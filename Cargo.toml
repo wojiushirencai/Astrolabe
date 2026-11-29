@@ -3,7 +3,7 @@ members = ["crates/astrolabe-core", "crates/astrolabe-mcp"]
 resolver = "2"
 
 [workspace.package]
-version = "0.18.0"
+version = "0.18.1"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -67,9 +67,12 @@ tree-sitter-lua = "0.5"
 # Protobuf IDL (LanguageFn / tree-sitter-language, host tree-sitter 0.27).
 tree-sitter-proto = "0.6.0"
 # astrolabe-mcp. Caret (not `=`) so patch releases still apply.
-# rmcp 3.9.0 includes fixes for RUSTSEC-2026-0457, -0461, and -0462.
+# rmcp >= 3.9.0 includes fixes for RUSTSEC-2026-0457, -0461, and -0462.
 # It retains MCP spec 2026-07-28 support and the per-request `_meta` lifecycle.
-rmcp = { version = "3.9.0", features = ["server", "transport-io", "schemars"] }
+# rmcp 3.12.0 makes chrono optional (rust-sdk PR #1474). Disable default
+# features to drop chrono (RUSTSEC-2026-0543, unmaintained) and keep the
+# remaining former defaults explicitly: base64, macros, server.
+rmcp = { version = "3.12.0", default-features = false, features = ["base64", "macros", "server", "transport-io", "schemars"] }
 schemars = "1.2"
 regex = "1.13"
 tokio = { version = "1.47.1", features = ["macros", "rt-multi-thread", "io-std", "signal"] }
