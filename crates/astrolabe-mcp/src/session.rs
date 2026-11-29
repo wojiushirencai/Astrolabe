@@ -1695,8 +1695,80 @@ pub(crate) fn unroutable_message(children: &[PathBuf]) -> String {
     {
         out.push_str(&format!("e.g. root=\"{name}\"\n"));
     }
+    out.push_str(
+        "Tip: use search_code with root=\"*\" (or omit root) to search across all sub-repos.\n",
+    );
     out.push_str("confidence: unknown");
     out
+}
+
+/// Pure cleanliness check for a watched session's freshness state, matching
+/// [`run_barrier`] / [`barrier_decision`]: the watcher baseline must be seeded,
+/// the event stream must not be distrusted, there must be no unacknowledged
+/// suspects, and the watermark must still be within `fresh_window`.
+fn freshness_is_clean(
+    seeded: bool,
+    distrusted: bool,
+    suspects_empty: bool,
+    watermark_age: Duration,
+    fresh_window: Duration,
+) -> bool {
+    seeded && !distrusted && suspects_empty && watermark_age <= fresh_window
+}
+
+/// Read-only snapshot of resident child sessions that are Ready and clean
+/// (no unapplied updates, no pending/in-flight rebuild, and a fresh seeded
+/// watcher if enabled). Never activates, touches LRU residency, wakes
+/// hibernated sessions, or runs barriers/repairs.
+pub(crate) fn snapshot_ready_children(
+    dispatch: &DispatchState,
+) -> Vec<(PathBuf, Arc<RootSession>, Arc<crate::index::RepoIndex>)> {
+    let entries: Vec<(PathBuf, Arc<RootSession>)> = {
+        let map = dispatch.sessions.lock_or_recover();
+        map.iter()
+            .map(|(root, session)| (root.clone(), Arc::clone(session)))
+            .collect()
+    };
+    let mut ready = Vec::with_capacity(entries.len());
+    for (root, session) in entries {
+        if session.closed.load(Ordering::SeqCst) || session.rebuild_inflight.load(Ordering::SeqCst)
+        {
+            continue;
+        }
+        let Some(index) = session.snapshot_ready() else {
+            continue;
+        };
+        if !session.pending.lock_or_recover().is_empty() {
+            continue;
+        }
+        let health_clean = {
+            let health = session.apply_health.lock_or_recover();
+            health.unapplied.is_empty() && health.in_rebuild.is_empty()
+        };
+        if !health_clean {
+            continue;
+        }
+        let freshness_log = session.freshness.lock_or_recover().clone();
+        if let Some(log) = freshness_log {
+            let seeded = log.is_seeded();
+            if !seeded {
+                continue;
+            }
+            let snap = log.snapshot();
+            let fresh_window = fresh_window_for(&session.knobs, log.poll_cycle());
+            if !freshness_is_clean(
+                seeded,
+                snap.distrusted,
+                snap.suspects.is_empty(),
+                snap.watermark.elapsed(),
+                fresh_window,
+            ) {
+                continue;
+            }
+        }
+        ready.push((root, session, index));
+    }
+    ready
 }
 
 pub(crate) fn route_session(
@@ -2393,7 +2465,27 @@ mod tests {
         let msg = unroutable_message(&[PathBuf::from("/proj/alpha"), PathBuf::from("/proj/beta")]);
         assert!(msg.contains("/proj/alpha"), "{msg}");
         assert!(msg.contains("/proj/beta"), "{msg}");
-        assert!(msg.contains("confidence: unknown"), "{msg}");
+        assert!(
+            msg.contains(
+                "Tip: use search_code with root=\"*\" (or omit root) to search across all sub-repos.\nconfidence: unknown"
+            ),
+            "{msg}"
+        );
+        for hidden in [
+            "budget_tokens",
+            "depth",
+            "agent_id",
+            "context_lines",
+            "count_only",
+            "group",
+            "character",
+            "severity",
+        ] {
+            assert!(
+                !msg.contains(hidden),
+                "unroutable_message must not mention unadvertised param {hidden}: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -3465,5 +3557,277 @@ mod tests {
         assert!(!has_symbol(&session, "other"));
         session.teardown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_ready_children_filters_dirty_and_non_ready_without_mutating_residency() {
+        let base = unique_temp_dir();
+        let dirs: Vec<PathBuf> = [
+            "clean_plain",
+            "clean_watched",
+            "closed",
+            "building",
+            "failed",
+            "hibernated",
+            "dirty_unapplied",
+            "dirty_in_rebuild",
+            "dirty_freshness",
+            "dirty_rebuild_inflight",
+            "dirty_pending",
+        ]
+        .into_iter()
+        .map(|name| {
+            let d = base.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+            d
+        })
+        .collect();
+
+        let dispatch = DispatchState::new(dirs.clone(), McpKnobs::default(), 8 * 1024 * 1024);
+        let no_watch = || McpKnobs {
+            watch_mode: None,
+            ..McpKnobs::default()
+        };
+        let make_ready = |dir: &Path, shared: &Arc<RepoIndex>| -> Arc<RootSession> {
+            let s = RootSession::new(dir.to_path_buf(), no_watch(), 8 * 1024 * 1024);
+            *s.state.write().unwrap() = IndexState::Ready(Arc::clone(shared));
+            s
+        };
+
+        // 0: clean Ready (no freshness log) — build once and reuse across fixtures
+        let clean_plain = ready_session(&dirs[0]);
+        let shared_index = clean_plain.snapshot_ready().expect("ready");
+        clean_plain.last_active.store(42, Ordering::Relaxed);
+
+        // 1: clean Ready (seeded FreshnessLog, no suspects)
+        let clean_watched = make_ready(&dirs[1], &shared_index);
+        let (_rx_clean, handle_clean, log_clean) = Watcher::new(dirs[1].clone())
+            .events(false)
+            .poll_interval(Duration::from_secs(3600))
+            .spawn_with_log();
+        let start = Instant::now();
+        while !log_clean.is_seeded() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never seeded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *clean_watched.freshness.lock().unwrap() = Some(log_clean);
+        clean_watched.last_active.store(77, Ordering::Relaxed);
+
+        // 2: closed Ready session
+        let closed = make_ready(&dirs[2], &shared_index);
+        closed.closed.store(true, Ordering::SeqCst);
+
+        // 3: Building session
+        let building = RootSession::new(dirs[3].clone(), no_watch(), 8 * 1024 * 1024);
+
+        // 4: Failed session
+        let failed = RootSession::new(dirs[4].clone(), no_watch(), 8 * 1024 * 1024);
+        *failed.state.write().unwrap() = IndexState::Failed("boom".to_string());
+
+        // 5: Hibernated session
+        let hibernated = RootSession::new(dirs[5].clone(), no_watch(), 8 * 1024 * 1024);
+        *hibernated.state.write().unwrap() = IndexState::Hibernated;
+
+        // 6: dirty apply_health.unapplied
+        let dirty_unapplied = make_ready(&dirs[6], &shared_index);
+        dirty_unapplied
+            .apply_health
+            .lock()
+            .unwrap()
+            .unapplied
+            .modified
+            .push(RelPath::new("a.py"));
+
+        // 7: dirty apply_health.in_rebuild
+        let dirty_in_rebuild = make_ready(&dirs[7], &shared_index);
+        dirty_in_rebuild
+            .apply_health
+            .lock()
+            .unwrap()
+            .in_rebuild
+            .modified
+            .push(RelPath::new("a.py"));
+
+        // 8: dirty freshness (unacknowledged suspect)
+        let dirty_freshness = make_ready(&dirs[8], &shared_index);
+        let mut dirty_watcher = Watcher::new(dirs[8].clone())
+            .events(false)
+            .debounce(Duration::ZERO)
+            .poll_interval(Duration::from_secs(3600));
+        assert!(dirty_watcher.check().is_empty());
+        let (rx_dirty, handle_dirty, log_dirty) = dirty_watcher.spawn_with_log();
+        *dirty_freshness.freshness.lock().unwrap() = Some(Arc::clone(&log_dirty));
+        std::fs::write(dirs[8].join("b.py"), "def beta():\n    return 2\n").unwrap();
+        log_dirty.request_verification();
+        let batch = rx_dirty.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(batch.iter().any(|(_, p)| p.as_str() == "b.py"));
+        assert!(!log_dirty.snapshot().suspects.is_empty());
+
+        // 9: rebuild_inflight
+        let dirty_rebuild_inflight = make_ready(&dirs[9], &shared_index);
+        dirty_rebuild_inflight
+            .rebuild_inflight
+            .store(true, Ordering::SeqCst);
+
+        // 10: non-empty pending changeset
+        let dirty_pending = make_ready(&dirs[10], &shared_index);
+        dirty_pending
+            .pending
+            .lock()
+            .unwrap()
+            .modified
+            .push(RelPath::new("a.py"));
+
+        {
+            let mut map = dispatch.sessions.lock().unwrap();
+            for s in [
+                &clean_plain,
+                &clean_watched,
+                &closed,
+                &building,
+                &failed,
+                &hibernated,
+                &dirty_unapplied,
+                &dirty_in_rebuild,
+                &dirty_freshness,
+                &dirty_rebuild_inflight,
+                &dirty_pending,
+            ] {
+                map.insert(s.root.clone(), Arc::clone(s));
+            }
+        }
+
+        // Pre-populate dispatcher resident set with a known entry and order to
+        // verify snapshot_ready_children never mutates it.
+        let resident_before = {
+            let mut disp = dispatch.dispatcher.lock().unwrap();
+            let _ = disp.activate(&dirs[0], Instant::now());
+            disp.resident().to_vec()
+        };
+
+        let snapped = snapshot_ready_children(&dispatch);
+        let snapped_roots: HashSet<PathBuf> = snapped.iter().map(|(r, _, _)| r.clone()).collect();
+        let expected_roots: HashSet<PathBuf> =
+            [clean_plain.root.clone(), clean_watched.root.clone()]
+                .into_iter()
+                .collect();
+        assert_eq!(snapped_roots, expected_roots);
+
+        // Read-only guarantees:
+        // - dispatcher resident set untouched
+        assert_eq!(
+            dispatch.dispatcher.lock().unwrap().resident(),
+            resident_before.as_slice()
+        );
+        // - hibernated session was NOT woken
+        assert!(matches!(
+            *hibernated.state.read().unwrap(),
+            IndexState::Hibernated
+        ));
+        // - clean sessions' last_active was NOT touched
+        assert_eq!(clean_plain.last_active.load(Ordering::Relaxed), 42);
+        assert_eq!(clean_watched.last_active.load(Ordering::Relaxed), 77);
+        // - dirty freshness suspects were NOT consumed or repaired
+        assert!(log_dirty
+            .snapshot()
+            .suspects
+            .contains(&RelPath::new("b.py")));
+        assert!(!has_symbol(&dirty_freshness, "beta"));
+
+        handle_clean.stop();
+        handle_dirty.stop();
+        teardown_all(&dispatch);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_ready_children_skips_overdue_watermark_and_unseeded_freshness() {
+        // Pure freshness predicate: unseeded, distrusted, non-empty suspects,
+        // or watermark age exceeding fresh_window must all be rejected.
+        assert!(!freshness_is_clean(
+            false,
+            false,
+            true,
+            Duration::ZERO,
+            FRESH_WINDOW
+        ));
+        assert!(!freshness_is_clean(
+            true,
+            true,
+            true,
+            Duration::ZERO,
+            FRESH_WINDOW
+        ));
+        assert!(!freshness_is_clean(
+            true,
+            false,
+            false,
+            Duration::ZERO,
+            FRESH_WINDOW
+        ));
+        assert!(!freshness_is_clean(
+            true,
+            false,
+            true,
+            FRESH_WINDOW + Duration::from_nanos(1),
+            FRESH_WINDOW
+        ));
+        assert!(freshness_is_clean(
+            true,
+            false,
+            true,
+            FRESH_WINDOW,
+            FRESH_WINDOW
+        ));
+
+        // End-to-end overdue watermark via snapshot_ready_children: once a
+        // stopped watcher's watermark ages past fresh_window_for(...), the
+        // session must be skipped so cross-child search falls back to OnDisk.
+        let dir = unique_temp_dir();
+        std::fs::write(dir.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        let session = ready_session(&dir);
+        let (_rx, handle, log) = Watcher::new(dir.clone())
+            .events(false)
+            .poll_interval(Duration::from_millis(100))
+            .spawn_with_log();
+        let start = Instant::now();
+        while !log.is_seeded() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never seeded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.stop();
+        *session.freshness.lock().unwrap() = Some(Arc::clone(&log));
+
+        let dispatch = DispatchState::new(
+            vec![session.root.clone()],
+            McpKnobs::default(),
+            8 * 1024 * 1024,
+        );
+        dispatch
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(session.root.clone(), Arc::clone(&session));
+
+        let window = fresh_window_for(&session.knobs, log.poll_cycle());
+        assert_eq!(window, FRESH_WINDOW);
+        assert_eq!(
+            snapshot_ready_children(&dispatch).len(),
+            1,
+            "fresh seeded watermark must be accepted"
+        );
+
+        let wm = log.watermark();
+        while wm.elapsed() <= window {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            snapshot_ready_children(&dispatch).is_empty(),
+            "overdue watermark must be skipped by snapshot_ready_children"
+        );
+
+        teardown_all(&dispatch);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

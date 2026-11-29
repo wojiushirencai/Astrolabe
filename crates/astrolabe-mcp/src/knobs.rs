@@ -17,6 +17,12 @@ use crate::roots::{DEFAULT_IDLE_SECS, DEFAULT_RESIDENT_ROOTS};
 pub(crate) const DEFAULT_SAFETY_SECS: u64 = 1800;
 /// Default storm threshold (`ASTROLABE_STORM_PATHS`).
 pub(crate) const DEFAULT_STORM_PATHS: usize = 5000;
+/// Default max child repos scanned in a cross-repo search (`ASTROLABE_CROSS_SEARCH_MAX_CHILDREN`).
+pub const DEFAULT_CROSS_SEARCH_MAX_CHILDREN: usize = 20;
+/// Default wall-clock budget in seconds for a cross-repo search (`ASTROLABE_CROSS_SEARCH_SECS`).
+pub const DEFAULT_CROSS_SEARCH_SECS: u64 = 15;
+/// Default max total files scanned in a cross-repo search (`ASTROLABE_CROSS_SEARCH_MAX_FILES`).
+pub const DEFAULT_CROSS_SEARCH_MAX_FILES: usize = 50_000;
 
 /// Watcher mode selected from `ASTROLABE_WATCH_SECS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +48,9 @@ pub(crate) struct McpKnobs {
     /// git repository nor marked by `.astrolabe/project.yml` (startup root and
     /// per-call `index_root`). Off by default.
     pub allow_non_git_root: bool,
+    pub cross_search_max_children: usize,
+    pub cross_search_secs: u64,
+    pub cross_search_max_files: usize,
 }
 
 impl Default for McpKnobs {
@@ -57,6 +66,9 @@ impl Default for McpKnobs {
             reindex_throttle: DEFAULT_REINDEX_THROTTLE,
             loop_guard: crate::loop_guard::LoopGuardConfig::default(),
             allow_non_git_root: false,
+            cross_search_max_children: DEFAULT_CROSS_SEARCH_MAX_CHILDREN,
+            cross_search_secs: DEFAULT_CROSS_SEARCH_SECS,
+            cross_search_max_files: DEFAULT_CROSS_SEARCH_MAX_FILES,
         }
     }
 }
@@ -92,6 +104,25 @@ impl McpKnobs {
             reindex_throttle: reindex_throttle_from_env(),
             loop_guard: crate::loop_guard::LoopGuardConfig::from_env(),
             allow_non_git_root: allow_non_git_root_from_env(),
+            cross_search_max_children: parse_positive_usize_knob(
+                std::env::var("ASTROLABE_CROSS_SEARCH_MAX_CHILDREN")
+                    .ok()
+                    .as_deref(),
+                DEFAULT_CROSS_SEARCH_MAX_CHILDREN,
+                "ASTROLABE_CROSS_SEARCH_MAX_CHILDREN",
+            ),
+            cross_search_secs: parse_positive_u64_knob(
+                std::env::var("ASTROLABE_CROSS_SEARCH_SECS").ok().as_deref(),
+                DEFAULT_CROSS_SEARCH_SECS,
+                "ASTROLABE_CROSS_SEARCH_SECS",
+            ),
+            cross_search_max_files: parse_positive_usize_knob(
+                std::env::var("ASTROLABE_CROSS_SEARCH_MAX_FILES")
+                    .ok()
+                    .as_deref(),
+                DEFAULT_CROSS_SEARCH_MAX_FILES,
+                "ASTROLABE_CROSS_SEARCH_MAX_FILES",
+            ),
         }
     }
 }
@@ -199,6 +230,31 @@ pub(crate) fn parse_usize_knob(raw: Option<&str>, default: usize, name: &str) ->
     }
 }
 
+pub(crate) fn parse_u64_knob(raw: Option<&str>, default: u64, name: &str) -> u64 {
+    match raw {
+        None => default,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                tracing::warn!(
+                    value = %raw,
+                    knob = name,
+                    "invalid env value; using default"
+                );
+                default
+            }
+        },
+    }
+}
+
+pub(crate) fn parse_positive_usize_knob(raw: Option<&str>, default: usize, name: &str) -> usize {
+    parse_usize_knob(raw, default, name).max(1)
+}
+
+pub(crate) fn parse_positive_u64_knob(raw: Option<&str>, default: u64, name: &str) -> u64 {
+    parse_u64_knob(raw, default, name).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +357,117 @@ mod tests {
         assert_eq!(defaults.idle, Duration::from_secs(DEFAULT_IDLE_SECS));
         assert_eq!(defaults.resident_roots, DEFAULT_RESIDENT_ROOTS);
         assert!(!defaults.allow_non_git_root);
+        assert_eq!(
+            defaults.cross_search_max_children,
+            DEFAULT_CROSS_SEARCH_MAX_CHILDREN
+        );
+        assert_eq!(defaults.cross_search_secs, DEFAULT_CROSS_SEARCH_SECS);
+        assert_eq!(
+            defaults.cross_search_max_files,
+            DEFAULT_CROSS_SEARCH_MAX_FILES
+        );
+    }
+
+    #[test]
+    fn parse_cross_search_knobs_defaults_overrides_clamp_and_invalid() {
+        assert_eq!(
+            parse_positive_usize_knob(
+                None,
+                DEFAULT_CROSS_SEARCH_MAX_CHILDREN,
+                "ASTROLABE_CROSS_SEARCH_MAX_CHILDREN",
+            ),
+            20
+        );
+        assert_eq!(
+            parse_positive_usize_knob(
+                Some("0"),
+                DEFAULT_CROSS_SEARCH_MAX_CHILDREN,
+                "ASTROLABE_CROSS_SEARCH_MAX_CHILDREN",
+            ),
+            1
+        );
+        assert_eq!(
+            parse_positive_usize_knob(
+                Some(" 8 "),
+                DEFAULT_CROSS_SEARCH_MAX_CHILDREN,
+                "ASTROLABE_CROSS_SEARCH_MAX_CHILDREN",
+            ),
+            8
+        );
+        assert_eq!(
+            parse_positive_usize_knob(
+                Some("invalid"),
+                DEFAULT_CROSS_SEARCH_MAX_CHILDREN,
+                "ASTROLABE_CROSS_SEARCH_MAX_CHILDREN",
+            ),
+            20
+        );
+
+        assert_eq!(
+            parse_positive_u64_knob(
+                None,
+                DEFAULT_CROSS_SEARCH_SECS,
+                "ASTROLABE_CROSS_SEARCH_SECS",
+            ),
+            15
+        );
+        assert_eq!(
+            parse_positive_u64_knob(
+                Some("0"),
+                DEFAULT_CROSS_SEARCH_SECS,
+                "ASTROLABE_CROSS_SEARCH_SECS",
+            ),
+            1
+        );
+        assert_eq!(
+            parse_positive_u64_knob(
+                Some(" 45 "),
+                DEFAULT_CROSS_SEARCH_SECS,
+                "ASTROLABE_CROSS_SEARCH_SECS",
+            ),
+            45
+        );
+        assert_eq!(
+            parse_positive_u64_knob(
+                Some("-3"),
+                DEFAULT_CROSS_SEARCH_SECS,
+                "ASTROLABE_CROSS_SEARCH_SECS",
+            ),
+            15
+        );
+
+        assert_eq!(
+            parse_positive_usize_knob(
+                None,
+                DEFAULT_CROSS_SEARCH_MAX_FILES,
+                "ASTROLABE_CROSS_SEARCH_MAX_FILES",
+            ),
+            50_000
+        );
+        assert_eq!(
+            parse_positive_usize_knob(
+                Some("0"),
+                DEFAULT_CROSS_SEARCH_MAX_FILES,
+                "ASTROLABE_CROSS_SEARCH_MAX_FILES",
+            ),
+            1
+        );
+        assert_eq!(
+            parse_positive_usize_knob(
+                Some("1200"),
+                DEFAULT_CROSS_SEARCH_MAX_FILES,
+                "ASTROLABE_CROSS_SEARCH_MAX_FILES",
+            ),
+            1200
+        );
+        assert_eq!(
+            parse_positive_usize_knob(
+                Some("bogus"),
+                DEFAULT_CROSS_SEARCH_MAX_FILES,
+                "ASTROLABE_CROSS_SEARCH_MAX_FILES",
+            ),
+            50_000
+        );
     }
 
     #[test]

@@ -6,6 +6,36 @@ npm 已发布为 `@zlnap/astrolabe`；crates.io 尚未发布。tag 与 release �
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-11-30
+
+### 中文
+
+#### 新增与增强：多仓库工作区跨子仓 `search_code` 与工作区感知提示词（Added / Changed）
+- **跨子仓只读 `search_code`**：在多仓库工作区中省略 `root`（且 `path_filter` 不以子仓名开头）或显式传 `root="*"` 时，`search_code` 自动搜索全部直接 `.git` 子仓（优先查干净的驻留内存索引，对其余未驻留/无索引/构建中/脏子仓走有界只读磁盘扫描，绝不触发冷建、watcher、redb 锁或 3 槽 LRU 互踢）。
+- 命中路径统一输出 `<sub-repo>/<rel>`，可直接回传 `find_symbol`、`find_refs`、`goto_def`、`get_diag` 或内置 `Read`；新增公平文件分摊、子仓上限（`ASTROLABE_CROSS_SEARCH_MAX_CHILDREN=20`）、时间预算（`ASTROLABE_CROSS_SEARCH_SECS=15`）与文件上限（`ASTROLABE_CROSS_SEARCH_MAX_FILES=50000`）四道护栏，触发截断时降级为 `confidence: partial` 并显式列出未扫完子仓，绝不误报 `fully listed`。
+- **多仓感知 L1 与动态工具 Schema**：连接时在 L1 指令（含 Claude Code / Cursor 及 `astrolabe setup --scope=project` 生成的 `.cursor/rules/astrolabe.mdc`）中准确声明多仓库工作区与候选子仓名单；仅在多仓模式下通过 `listed_tools()` 为全部 7 个工具动态补充 `root` / `index_root` 路由说明，保持单仓库模式字节级零变化与零分裂护栏。
+- **依赖安全更新**：升级 `rmcp` 至 `3.12.0` 并移除不再维护的 `chrono` 传递依赖（消除 `RUSTSEC-2026-0543`）。
+
+#### 安装与升级
+```bash
+npm i -g @zlnap/astrolabe@0.18.1
+astrolabe setup
+```
+
+### English
+
+#### Added / Changed (Multi-project cross-child `search_code` & workspace-aware prompts)
+- **Cross-child read-only `search_code`**: In multi-project workspaces, omitting `root` (with no child-prefixed `path_filter`) or passing `root="*"` searches across all direct `.git` sub-repos—querying clean resident in-memory indexes first and running bounded, cancellable read-only disk scans on cold/unindexed/building/dirty children without activating sessions, starting watchers, acquiring redb locks, or thrashing the 3-slot LRU cache.
+- Emitted `<sub-repo>/<rel>` paths round-trip directly into `find_symbol`, `find_refs`, `goto_def`, `get_diag`, and built-in `Read`. Added fair-share file quotas and configurable guardrails (`ASTROLABE_CROSS_SEARCH_MAX_CHILDREN=20`, `ASTROLABE_CROSS_SEARCH_SECS=15`, `ASTROLABE_CROSS_SEARCH_MAX_FILES=50000`); incomplete scans report `confidence: partial` with explicit `Truncated`/`Unsearched` lists and never claim `fully listed`.
+- **Workspace-aware L1 & dynamic tool schemas**: Connection L1 instructions (for Claude Code, Cursor, and `astrolabe setup --scope=project` `.cursor/rules/astrolabe.mdc`) now declare multi-project sub-repo candidates and routing rules up front, and `listed_tools()` dynamically annotates `root`/`index_root` and all 7 tool descriptions only in multi-project mode while keeping single-repo schemas byte-for-byte unchanged.
+- **Dependencies**: Upgrade `rmcp` to `3.12.0` and drop unmaintained `chrono` (`RUSTSEC-2026-0543`).
+
+#### Install or upgrade
+```bash
+npm i -g @zlnap/astrolabe@0.18.1
+astrolabe setup
+```
+
 ## [0.18.0] - 2026-11-28
 
 ### 中文
