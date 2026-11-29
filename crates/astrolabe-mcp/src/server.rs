@@ -449,13 +449,17 @@ fn is_test_path(path: &str) -> bool {
         .any(|m| lower.starts_with(m) || lower.contains(&format!("/{m}")))
 }
 
+fn strip_leading_child(path: &str) -> &str {
+    path.split_once('/').map_or(path, |(_, rel)| rel)
+}
+
 /// Order broad-query hits for the preview: definition lines first, other
 /// non-test hits next, test/docs/example files last (stable within each class).
 fn rank_broad_hits<'a>(index: &RepoIndex, hits: &'a [SearchHit]) -> Vec<&'a SearchHit> {
     // Definition start lines, built only for the files that have hits.
     let mut defs: std::collections::HashMap<&str, Option<std::collections::HashSet<u32>>> =
         std::collections::HashMap::new();
-    let mut is_def = |path: &'a str, line: u32| {
+    rank_broad_hits_with(hits, false, |path, line| {
         defs.entry(path)
             .or_insert_with(|| {
                 index.file_id(path).map(|f| {
@@ -475,12 +479,24 @@ fn rank_broad_hits<'a>(index: &RepoIndex, hits: &'a [SearchHit]) -> Vec<&'a Sear
             })
             .as_ref()
             .is_some_and(|set| set.contains(&line))
-    };
+    })
+}
+
+fn rank_broad_hits_with<'a>(
+    hits: &'a [SearchHit],
+    strip_child_prefix: bool,
+    mut is_def: impl FnMut(&'a str, u32) -> bool,
+) -> Vec<&'a SearchHit> {
     let mut ranked: Vec<(u8, usize, &SearchHit)> = hits
         .iter()
         .enumerate()
         .map(|(i, h)| {
-            let class = if is_test_path(&h.path) {
+            let classify_path = if strip_child_prefix {
+                strip_leading_child(&h.path)
+            } else {
+                h.path.as_str()
+            };
+            let class = if is_test_path(classify_path) {
                 2
             } else if !h.text_only && is_def(&h.path, h.line as u32) {
                 0
@@ -826,6 +842,16 @@ const GROUP_FULL_HITS: usize = 40;
 /// Closing line of a hit listing: totals and whether the listing is complete.
 /// A cut listing leads with a ready `path_filter` value for what is left.
 fn closure_line(hits: &[SearchHit], shown: usize, offset: usize, broad: bool) -> String {
+    closure_line_with_completeness(hits, shown, offset, broad, true)
+}
+
+fn closure_line_with_completeness(
+    hits: &[SearchHit],
+    shown: usize,
+    offset: usize,
+    broad: bool,
+    complete: bool,
+) -> String {
     let files = hits
         .iter()
         .map(|h| h.path.as_str())
@@ -835,7 +861,13 @@ fn closure_line(hits: &[SearchHit], shown: usize, offset: usize, broad: bool) ->
     let listed = offset + shown;
     if listed >= total {
         let fw = if files == 1 { "file" } else { "files" };
-        format!("Summary: {total} lines / {files} {fw}, fully listed.\n")
+        if complete {
+            format!("Summary: {total} lines / {files} {fw}, fully listed.\n")
+        } else {
+            format!(
+                "Summary: {total} lines / {files} {fw} from scanned sub-repos (incomplete — some sub-repos were truncated or not searched).\n"
+            )
+        }
     } else {
         let rest = if broad {
             hits
@@ -861,9 +893,18 @@ fn closure_line(hits: &[SearchHit], shown: usize, offset: usize, broad: bool) ->
 /// hit list, so a truncated page must not suggest `offset=` (which would not
 /// continue it). `folded_tests`: test rows counted per file instead of listed.
 fn grouped_closure_line(hits: &[SearchHit], shown: usize, folded_tests: usize) -> String {
+    grouped_closure_line_with_completeness(hits, shown, folded_tests, true)
+}
+
+fn grouped_closure_line_with_completeness(
+    hits: &[SearchHit],
+    shown: usize,
+    folded_tests: usize,
+    complete: bool,
+) -> String {
     let total = hits.len();
     if shown >= total {
-        return closure_line(hits, shown, 0, false);
+        return closure_line_with_completeness(hits, shown, 0, false, complete);
     }
     let files = hits
         .iter()
@@ -872,8 +913,13 @@ fn grouped_closure_line(hits: &[SearchHit], shown: usize, folded_tests: usize) -
         .len();
     if shown + folded_tests >= total {
         let fw = if files == 1 { "file" } else { "files" };
+        let partial_suffix = if complete {
+            ""
+        } else {
+            " (incomplete — some sub-repos were truncated or not searched)"
+        };
         return format!(
-            "Summary: {total} lines / {files} {fw}; {GROUP_TEST_ROWS} hits shown per test file; remaining {folded_tests} counted per file (path_filter=that file for full list).\n"
+            "Summary: {total} lines / {files} {fw}; {GROUP_TEST_ROWS} hits shown per test file; remaining {folded_tests} counted per file (path_filter=that file for full list){partial_suffix}.\n"
         );
     }
     let narrow = search_shape::suggest_path_filter(hits.iter().map(|h| h.path.as_str()))
@@ -928,7 +974,12 @@ fn is_doc_path(path: &str) -> bool {
 }
 
 /// `aggregate=top|dir|file` / `count_only`: counts and a total, no hit lines.
-fn render_search_counts(hits: &[SearchHit], aggregate: Option<&str>, offset: usize) -> String {
+fn render_search_counts(
+    hits: &[SearchHit],
+    aggregate: Option<&str>,
+    offset: usize,
+    complete: bool,
+) -> String {
     const MAX_ROWS: usize = 80;
     let total = hits.len();
     let mut all_files: BTreeSet<&str> = BTreeSet::new();
@@ -953,8 +1004,9 @@ fn render_search_counts(hits: &[SearchHit], aggregate: Option<&str>, offset: usi
         row.0 += 1;
         row.1.insert(path);
     }
+    let completeness = if complete { "complete" } else { "incomplete" };
     let mut out = format!(
-        "Count: total {total} hit lines / {} files / {} dirs / {} top-level dirs (complete; per line — multiple hits on one line count as 1 line, not occurrences).\n",
+        "Count: total {total} hit lines / {} files / {} dirs / {} top-level dirs ({completeness}; per line — multiple hits on one line count as 1 line, not occurrences).\n",
         all_files.len(),
         dirs.len(),
         tops.len()
@@ -1234,6 +1286,24 @@ fn render_grouped_hits(
     limit: usize,
     legend: bool,
 ) -> (String, usize, usize) {
+    render_grouped_hits_with(
+        hits,
+        limit,
+        legend,
+        false,
+        &|hit| enclosing_symbol(index, &hit.path, hit.line),
+        &mut |path| index.cached_lines(cache, path).map(|(lines, _)| lines),
+    )
+}
+
+fn render_grouped_hits_with(
+    hits: &[SearchHit],
+    limit: usize,
+    legend: bool,
+    strip_child_prefix: bool,
+    enclosing: &dyn Fn(&SearchHit) -> Option<CodeSymbol>,
+    cached_lines: &mut dyn FnMut(&str) -> Option<Arc<CachedLines>>,
+) -> (String, usize, usize) {
     struct Row {
         line: usize,
         role: &'static str,
@@ -1243,11 +1313,7 @@ fn render_grouped_hits(
     }
     let mut files: BTreeMap<&str, Vec<Row>> = BTreeMap::new();
     for hit in hits {
-        let sym = if hit.text_only {
-            None
-        } else {
-            enclosing_symbol(index, &hit.path, hit.line)
-        };
+        let sym = if hit.text_only { None } else { enclosing(hit) };
         files.entry(hit.path.as_str()).or_default().push(Row {
             line: hit.line,
             role: "",
@@ -1260,21 +1326,25 @@ fn render_grouped_hits(
     let mut tests: Vec<(&str, Vec<Row>)> = Vec::new();
     let mut docs: Vec<(&str, Vec<Row>)> = Vec::new();
     for (path, mut rows) in files {
-        if is_doc_path(path) {
+        let classify_path = if strip_child_prefix {
+            strip_leading_child(path)
+        } else {
+            path
+        };
+        if is_doc_path(classify_path) {
             for r in &mut rows {
                 r.role = "doc";
             }
             docs.push((path, rows));
             continue;
         }
-        let file_is_test = crate::explain::is_test_caller(path, "");
+        let file_is_test = crate::explain::is_test_caller(classify_path, "");
         let wanted: Vec<usize> = rows.iter().map(|r| r.line.saturating_sub(1)).collect();
         // Borrow source text for role classification; only the reference table is allocated.
-        let views = index
-            .cached_lines(cache, path)
-            .and_then(|(lines, _)| role_views(path, &lines.borrowed_lines(), &wanted));
+        let views = cached_lines(path)
+            .and_then(|lines| role_views(classify_path, &lines.borrowed_lines(), &wanted));
         for r in &mut rows {
-            let test = file_is_test || crate::explain::is_test_caller(path, &r.sym);
+            let test = file_is_test || crate::explain::is_test_caller(classify_path, &r.sym);
             r.role = match views
                 .as_ref()
                 .and_then(|v| v.get(&r.line.saturating_sub(1)))
@@ -2962,6 +3032,7 @@ confidence: unknown"
                 &matches,
                 params.aggregate.as_deref(),
                 params.offset,
+                complete,
             ));
             body.push_str(&format!(
                 "{total} {} / {files} {} (all scanned={complete}).\n",
@@ -3193,11 +3264,18 @@ confidence: unknown"
     fn listed_tools(&self) -> Vec<rmcp::model::Tool> {
         let mut tools = self.tool_router.list_all();
         tools.retain(|tool| !self.context.excludes(tool.name.as_ref()));
+        let multi_avail = self
+            .dispatch
+            .as_ref()
+            .map(|dispatch| crate::instructions::format_child_list(&dispatch.children, 8));
         for tool in &mut tools {
             let mut schema = Value::Object((*tool.input_schema).clone());
             slim_schema(&mut schema);
             if !full_schema_requested() {
                 hide_unadvertised_params(&mut schema, self.dispatch.is_some());
+            }
+            if let Some(avail) = multi_avail.as_deref() {
+                apply_multi_project_tool_metadata(tool, &mut schema, avail);
             }
             if let Value::Object(slim) = schema {
                 tool.input_schema = Arc::new(slim);
@@ -3445,6 +3523,256 @@ fn hide_unadvertised_params(schema: &mut Value, multi_root: bool) {
     if let Some(Value::Array(required)) = schema.get_mut("required") {
         required.retain(|name| !name.as_str().is_some_and(hidden));
     }
+}
+
+/// Enrich tool descriptions and `root`/`index_root` property descriptions for
+/// multi-project dispatcher sessions (single-repo catalogs stay untouched).
+fn apply_multi_project_tool_metadata(
+    tool: &mut rmcp::model::Tool,
+    schema: &mut Value,
+    avail: &str,
+) {
+    let name = tool.name.as_ref();
+    let suffix = match name {
+        "search_code" => Some(
+            " Multi-project: omit root or pass root=\"*\" to search all sub-repos (paths as <sub-repo>/<rel>); pass root=\"<name>\" or path_filter=\"<name>/...\" for one indexed sub-repo.",
+        ),
+        "resolve_contx" => Some(
+            " Multi-project: pass root=\"<name>\" (or mention the sub-repo in task_description/path_filter) to target one sub-repo.",
+        ),
+        "find_symbol" => Some(
+            " Multi-project: pass root=\"<name>\" (or path_filter=\"<name>/...\") to target one sub-repo.",
+        ),
+        "find_refs" => Some(
+            " Multi-project: pass root=\"<name>\" (or path=\"<name>/...\") to target one sub-repo.",
+        ),
+        "goto_def" => Some(
+            " Multi-project: pass root=\"<name>\" (or path=\"<name>/...\") to target one sub-repo.",
+        ),
+        "get_diag" => Some(
+            " Multi-project: pass root=\"<name>\" (or path=\"<name>/...\") to target one sub-repo.",
+        ),
+        "get_lang" => Some(" Multi-project: pass root=\"<name>\" to inspect one sub-repo."),
+        _ => None,
+    };
+    if let Some(suffix) = suffix {
+        let updated = match tool.description.as_deref() {
+            Some(base) => format!("{base}{suffix}"),
+            None => suffix.trim_start().to_string(),
+        };
+        tool.description = Some(Cow::Owned(updated));
+    }
+    if let Some(Value::Object(props)) = schema.get_mut("properties") {
+        if let Some(Value::Object(root_prop)) = props.get_mut("root") {
+            let root_desc = if name == "search_code" {
+                format!(
+                    "Sub-repo name, abs path, or \"*\" (or omit) to search all sub-repos. Available: {avail}."
+                )
+            } else {
+                format!(
+                    "Sub-repo name or abs path (or prefix path/path_filter with <sub-repo>/). Available: {avail}."
+                )
+            };
+            root_prop.insert("description".to_string(), Value::String(root_desc));
+        }
+        if let Some(Value::Object(index_root_prop)) = props.get_mut("index_root") {
+            index_root_prop.insert(
+                "description".to_string(),
+                Value::String(
+                    "Absolute or cwd-relative git repo directory to index for this call (for repos outside this workspace). Do not pass the multi-project parent directory."
+                        .to_string(),
+                ),
+            );
+        }
+    }
+}
+
+fn child_dir_display_name(child: &Path) -> String {
+    child
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| astrolabe_core::paths::display_path(child))
+}
+
+fn format_name_list(names: &[String], max_listed: usize) -> String {
+    let mut out = names
+        .iter()
+        .take(max_listed)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > max_listed {
+        let extra = names.len() - max_listed;
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!("and {extra} more"));
+    }
+    out
+}
+
+/// Sort workspace children deterministically and disambiguate duplicate
+/// basenames (e.g. two symlinked sub-repos pointing at different `*/service`
+/// directories) without introducing `/` so `<child>/<rel>` splitting stays
+/// unambiguous across lookup maps and path classifiers.
+fn sorted_unique_children(children: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut entries: Vec<(String, PathBuf)> = children
+        .iter()
+        .map(|c| (child_dir_display_name(c), c.clone()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut counts: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    for (name, _) in &entries {
+        *counts.entry(name.clone()).or_insert(0) += 1;
+    }
+
+    let mut used: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|(name, _)| counts.get(name).copied().unwrap_or(0) == 1)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
+
+    let mut out = Vec::with_capacity(entries.len());
+    for (base, path) in entries {
+        let unique = if counts.get(&base).copied().unwrap_or(0) == 1 {
+            base
+        } else {
+            let counter = next_suffix.entry(base.clone()).or_insert(1);
+            loop {
+                let candidate = format!("{base}#{counter}");
+                *counter += 1;
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
+        };
+        out.push((unique, path));
+    }
+    out
+}
+
+/// Non-recursive list of visible non-hidden directories directly under `parent`
+/// that are not in `children` (i.e. non-git sibling directories).
+fn non_git_sibling_dirs(parent: &Path, children: &[PathBuf]) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let is_child = children.iter().any(|c| {
+            astrolabe_core::paths::paths_eq_normalized(&canonical, c)
+                || astrolabe_core::paths::paths_eq_normalized(&path, c)
+        });
+        if !is_child {
+            dirs.push(name);
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+fn format_non_git_sibling_note(dirs: &[String]) -> String {
+    if dirs.is_empty() {
+        return String::new();
+    }
+    let list = format_name_list(dirs, 4);
+    format!(
+        "Note: searched git sub-repos only; non-git sibling dirs ({list}) were not searched — use built-in Grep/Read for them (or pass index_root if marked with .astrolabe/project.yml).\n"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrossCollectStop {
+    None,
+    Cancelled,
+    TimedOut,
+    HitCap,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_cross_child_text_hits(
+    child_root: &Path,
+    child_name: &str,
+    rels: &[&str],
+    found: Vec<(usize, Vec<astrolabe_core::text_search::TextHit>)>,
+    params: &SearchParams,
+    plan: &SearchPlan,
+    counting: bool,
+    strings_are_code: bool,
+    hit_cap: usize,
+    deadline: std::time::Instant,
+    cancel: Option<&AtomicBool>,
+    total_hits: &mut usize,
+    skipped: &mut usize,
+    unlexed: &mut BTreeSet<String>,
+    out_hits: &mut Vec<SearchHit>,
+) -> CrossCollectStop {
+    for (idx, mut file_hits) in found {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return CrossCollectStop::Cancelled;
+        }
+        if std::time::Instant::now() >= deadline {
+            return CrossCollectStop::TimedOut;
+        }
+        let rel = rels[idx];
+        let qualified = format!("{child_name}/{rel}");
+        if params.skip_comments {
+            if astrolabe_core::Language::from_path(&RelPath::new(rel)).is_none() && is_doc_path(rel)
+            {
+                *skipped += file_hits.len();
+                continue;
+            }
+            if crate::code_mask::has_lexer(rel) {
+                let text =
+                    astrolabe_core::text::read_source(&child_root.join(rel)).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                if let Some(mask) = crate::code_mask::code_mask(rel, &lines, strings_are_code) {
+                    let before = file_hits.len();
+                    file_hits.retain(|hit| {
+                        let l = (hit.line as usize).saturating_sub(1);
+                        match (lines.get(l), mask.get(l)) {
+                            (Some(line), Some(m)) => plan
+                                .matcher
+                                .find_iter(line)
+                                .any(|f| m.get(f.start()).copied().unwrap_or(true)),
+                            _ => true,
+                        }
+                    });
+                    *skipped += before - file_hits.len();
+                }
+            } else if !file_hits.is_empty() {
+                unlexed.insert(crate::code_mask::type_label(rel));
+            }
+        }
+        for hit in file_hits {
+            if *total_hits >= hit_cap {
+                return CrossCollectStop::HitCap;
+            }
+            *total_hits += 1;
+            out_hits.push(SearchHit {
+                path: qualified.clone(),
+                line: hit.line as usize,
+                text: if counting {
+                    String::new()
+                } else {
+                    clip_match_line(&hit.text, &params.query, Some(&plan.matcher))
+                },
+                text_only: true,
+            });
+        }
+    }
+    CrossCollectStop::None
 }
 
 fn slim_schema(value: &mut Value) {
@@ -4527,6 +4855,55 @@ impl AstrolabeServer {
             .filter(|s| !s.is_empty())
             .map(crate::hooks::sanitize_agent_component);
         let run = || {
+            let has_index_root = params
+                .index_root
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+
+            if !has_index_root {
+                if let Some(dispatch) = self.dispatch.clone() {
+                    let root_arg = params
+                        .root
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match root_arg {
+                        Some("*") => return self.search_code_cross_child(&dispatch, &params),
+                        Some(_) => {}
+                        None => {
+                            let path_routed = {
+                                let disp = dispatch
+                                    .dispatcher
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                params
+                                    .path_filter
+                                    .as_deref()
+                                    .and_then(|p| disp.route_path(p))
+                                    .map(|(child, rest)| (child.to_path_buf(), rest))
+                            };
+                            if let Some((child, rest)) = path_routed {
+                                let hint = child.to_string_lossy().into_owned();
+                                let _requested_scope = query_scope::enter(None, &hint);
+                                params.path_filter = (!rest.is_empty()).then_some(rest);
+                                params.root = Some(hint.clone());
+                                if let Some(building) = self.building_session(&hint) {
+                                    return self.search_while_building(&building, &params);
+                                }
+                                return self.guarded("search_code", &hint, &signature, || {
+                                    self.search_code_inner(params)
+                                });
+                            }
+                            return self.search_code_cross_child(&dispatch, &params);
+                        }
+                    }
+                } else if params.root.as_deref().map(str::trim) == Some("*") {
+                    // Single-repo mode: treat root="*" as a harmless no-op.
+                    params.root = None;
+                }
+            }
+
             // The query is a search string, never a routing hint.
             let route = match self.resolve_call_root(
                 params.index_root.as_deref(),
@@ -4553,6 +4930,1010 @@ impl AstrolabeServer {
             Some(agent) => dedup_agent::scope(agent, run),
             None => run(),
         }
+    }
+
+    fn search_code_cross_child(
+        &self,
+        dispatch: &DispatchState,
+        params: &SearchParams,
+    ) -> CallToolResult {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(dispatch.knobs.cross_search_secs);
+        self.search_code_cross_child_with_deadline(dispatch, params, deadline)
+    }
+
+    /// Cross-child `search_code` for multi-project workspaces: read-only
+    /// snapshot of clean resident indices plus bounded on-disk scan of cold
+    /// children, with zero session activation, residency churn, or store
+    /// writes.
+    #[allow(clippy::too_many_lines)]
+    fn search_code_cross_child_with_deadline(
+        &self,
+        dispatch: &DispatchState,
+        params: &SearchParams,
+        deadline: std::time::Instant,
+    ) -> CallToolResult {
+        const PER_CHILD_FILE_FLOOR: usize = 5_000;
+        const HIT_CAP: usize = 50_000;
+
+        let mut params = params.clone();
+        let regex_downgraded = apply_code_fragment_literal(&mut params);
+        params.path_filter = normalize_filter_for_root(&self.root, params.path_filter.as_deref());
+        let plan = match SearchPlan::new(&params) {
+            Ok(plan) => plan,
+            Err(error) => return self.finish_at(&self.root, text_error(error)),
+        };
+        let text_matcher = match astrolabe_core::text_search::build_matcher(
+            &params.query,
+            params.regex,
+            plan.sensitive,
+        ) {
+            Ok(matcher) => matcher,
+            Err(error) => {
+                return self.finish_at(&self.root, text_error(per_line_query_error(error)))
+            }
+        };
+        let excluded = |path: &str| plan.exclude.as_ref().is_some_and(|set| set.is_match(path));
+        let included = |path: &str| query_scope::matches_glob(plan.include.as_ref(), path);
+        let counting = params.count_only || params.aggregate.is_some();
+        let strings_are_code = params.query.contains(['"', '\'', '`']);
+
+        let ready_snapshot = session::snapshot_ready_children(dispatch);
+
+        enum ChildSource {
+            Indexed(Arc<RootSession>, Arc<RepoIndex>),
+            OnDisk,
+        }
+        struct ChildPlan {
+            alpha_idx: usize,
+            name: String,
+            root: PathBuf,
+            source: ChildSource,
+        }
+
+        let sorted_children = sorted_unique_children(&dispatch.children);
+        let children_total = sorted_children.len();
+
+        let mut child_roots: HashMap<String, PathBuf> = HashMap::with_capacity(children_total);
+        let mut indexed_list: Vec<ChildPlan> = Vec::new();
+        let mut cold_list: Vec<ChildPlan> = Vec::new();
+        let mut excluded_children_count: usize = 0;
+
+        for (alpha_idx, (name, child_root)) in sorted_children.into_iter().enumerate() {
+            child_roots.insert(name.clone(), child_root.clone());
+            // Probe a synthetic interior file path so leaf-file suffix patterns
+            // like `exclude=[".js"]` / `["-go"]` / `["_sdk"]` never prune a
+            // sub-repo named `next.js` / `grpc-go` / `python_sdk`, while whole-dir
+            // excludes like `exclude=["legacy"]` still skip the entire child.
+            let dir_excluded = plan
+                .exclude
+                .as_ref()
+                .is_some_and(|set| set.is_match(format!("{name}/__astrolabe_dir_probe__")));
+            if dir_excluded {
+                excluded_children_count += 1;
+                continue;
+            }
+            if let Some((_, session, index)) = ready_snapshot.iter().find(|(snap_root, _, _)| {
+                astrolabe_core::paths::paths_eq_normalized(snap_root, &child_root)
+            }) {
+                indexed_list.push(ChildPlan {
+                    alpha_idx,
+                    name,
+                    root: child_root,
+                    source: ChildSource::Indexed(Arc::clone(session), Arc::clone(index)),
+                });
+            } else {
+                cold_list.push(ChildPlan {
+                    alpha_idx,
+                    name,
+                    root: child_root,
+                    source: ChildSource::OnDisk,
+                });
+            }
+        }
+
+        let mut exec_order = indexed_list;
+        exec_order.extend(cold_list);
+
+        let mut truncated_children: Vec<String> = Vec::new();
+        let mut unsearched_children: Vec<String> = Vec::new();
+        let mut stop_reason: Option<&'static str> = None;
+
+        let max_children = dispatch.knobs.cross_search_max_children;
+        if exec_order.len() > max_children {
+            for overflow in exec_order.drain(max_children..) {
+                unsearched_children.push(overflow.name);
+            }
+            stop_reason = Some("child_cap");
+        }
+
+        let mut remaining_cold_children = exec_order
+            .iter()
+            .filter(|c| matches!(c.source, ChildSource::OnDisk))
+            .count();
+        let mut remaining_files = dispatch.knobs.cross_search_max_files;
+        let file_floor = PER_CHILD_FILE_FLOOR.min(dispatch.knobs.cross_search_max_files / 2);
+        let cancel = cancel::current();
+        let is_cancelled = || cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+
+        let mut per_child_hits: Vec<(usize, Vec<SearchHit>)> = Vec::new();
+        let mut indexed_children: HashMap<String, (Arc<RootSession>, Arc<RepoIndex>)> =
+            HashMap::new();
+        let mut total_hits: usize = 0;
+        let mut children_indexed: usize = 0;
+        let mut children_on_disk: usize = 0;
+        let mut any_path_matched_filter = false;
+        let mut skipped: usize = 0;
+        let mut unlexed: BTreeSet<String> = BTreeSet::new();
+
+        for (exec_idx, child) in exec_order.iter().enumerate() {
+            let pre_stop = if is_cancelled() {
+                Some("cancelled")
+            } else if std::time::Instant::now() >= deadline {
+                Some("timeout")
+            } else if total_hits >= HIT_CAP {
+                Some("hit_cap")
+            } else if matches!(child.source, ChildSource::OnDisk) && remaining_files == 0 {
+                Some("file_cap")
+            } else {
+                None
+            };
+            if let Some(reason) = pre_stop {
+                for rest in &exec_order[exec_idx..] {
+                    unsearched_children.push(rest.name.clone());
+                }
+                stop_reason = Some(reason);
+                break;
+            }
+
+            match &child.source {
+                ChildSource::Indexed(session, index) => {
+                    indexed_children
+                        .insert(child.name.clone(), (Arc::clone(session), Arc::clone(index)));
+                    let mut code_candidates: Vec<(&str, String)> = Vec::new();
+                    for file in &index.graph().files {
+                        let rel = file.path.as_str();
+                        let qualified = format!("{}/{rel}", child.name);
+                        if params
+                            .path_filter
+                            .as_deref()
+                            .is_none_or(|f| qualified.contains(f))
+                        {
+                            any_path_matched_filter = true;
+                            if !excluded(&qualified) && included(&qualified) {
+                                code_candidates.push((rel, qualified));
+                            }
+                        }
+                    }
+
+                    struct ChildCodeScan {
+                        hits: Vec<SearchHit>,
+                        cache_hit: bool,
+                        skipped: usize,
+                        unlexed: Option<String>,
+                    }
+                    let child_cancelled = AtomicBool::new(false);
+                    let child_timed_out = AtomicBool::new(false);
+                    let scanned: Vec<Option<ChildCodeScan>> = {
+                        use rayon::prelude::*;
+                        code_candidates
+                            .par_iter()
+                            .map(|(rel, qualified)| {
+                                if child_cancelled.load(Ordering::Relaxed)
+                                    || child_timed_out.load(Ordering::Relaxed)
+                                {
+                                    return None;
+                                }
+                                if cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                                    child_cancelled.store(true, Ordering::Relaxed);
+                                    return None;
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    child_timed_out.store(true, Ordering::Relaxed);
+                                    return None;
+                                }
+                                let (lines, cache_hit) =
+                                    index.cached_lines(&session.file_cache, rel)?;
+                                let mut out = ChildCodeScan {
+                                    hits: Vec::new(),
+                                    cache_hit,
+                                    skipped: 0,
+                                    unlexed: None,
+                                };
+                                let mut mask: Option<Option<Vec<Vec<bool>>>> = None;
+                                let mut buffer_matches = (!params.regex)
+                                    .then(|| plan.matcher.find_iter(lines.as_text()).peekable());
+                                let base = lines.as_text().as_ptr() as usize;
+                                for (line_no, line) in lines.iter().enumerate() {
+                                    if let Some(candidates) = &mut buffer_matches {
+                                        let start = line.as_ptr() as usize - base;
+                                        let end = start + line.len();
+                                        while candidates
+                                            .peek()
+                                            .is_some_and(|hit| hit.end() <= start)
+                                        {
+                                            candidates.next();
+                                        }
+                                        if candidates.peek().is_none_or(|hit| hit.start() >= end) {
+                                            continue;
+                                        }
+                                    }
+                                    if !plan.matcher.is_match(line) {
+                                        continue;
+                                    }
+                                    if params.skip_comments {
+                                        let mask = mask.get_or_insert_with(|| {
+                                            if crate::code_mask::has_lexer(rel) {
+                                                crate::code_mask::code_mask(
+                                                    rel,
+                                                    &lines.borrowed_lines(),
+                                                    strings_are_code,
+                                                )
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        if let Some(mask) = mask {
+                                            let real = plan.matcher.find_iter(line).any(|m| {
+                                                mask[line_no]
+                                                    .get(m.start())
+                                                    .copied()
+                                                    .unwrap_or(true)
+                                            });
+                                            if !real {
+                                                out.skipped += 1;
+                                                continue;
+                                            }
+                                        } else {
+                                            out.unlexed = Some(crate::code_mask::type_label(rel));
+                                        }
+                                    }
+                                    out.hits.push(SearchHit {
+                                        path: qualified.clone(),
+                                        line: line_no + 1,
+                                        text: if counting {
+                                            String::new()
+                                        } else {
+                                            clip_match_line(
+                                                line,
+                                                &params.query,
+                                                Some(&plan.matcher),
+                                            )
+                                        },
+                                        text_only: false,
+                                    });
+                                }
+                                Some(out)
+                            })
+                            .collect()
+                    };
+
+                    let mut child_hits: Vec<SearchHit> = Vec::new();
+                    let mut hit_cap_tripped = false;
+                    let mut child_cache_hits = 0u64;
+                    let mut child_cache_misses = 0u64;
+                    for scan in scanned.into_iter().flatten() {
+                        if scan.cache_hit {
+                            child_cache_hits += 1;
+                        } else {
+                            child_cache_misses += 1;
+                        }
+                        skipped += scan.skipped;
+                        unlexed.extend(scan.unlexed);
+                        for hit in scan.hits {
+                            if total_hits >= HIT_CAP {
+                                hit_cap_tripped = true;
+                                break;
+                            }
+                            total_hits += 1;
+                            child_hits.push(hit);
+                        }
+                        if hit_cap_tripped {
+                            break;
+                        }
+                    }
+                    session
+                        .cache_hits
+                        .fetch_add(child_cache_hits, Ordering::Relaxed);
+                    session
+                        .cache_misses
+                        .fetch_add(child_cache_misses, Ordering::Relaxed);
+
+                    let mid_stop = if child_cancelled.load(Ordering::Relaxed) || is_cancelled() {
+                        Some("cancelled")
+                    } else if child_timed_out.load(Ordering::Relaxed)
+                        || std::time::Instant::now() >= deadline
+                    {
+                        Some("timeout")
+                    } else if hit_cap_tripped {
+                        Some("hit_cap")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = mid_stop {
+                        if !child_hits.is_empty() {
+                            per_child_hits.push((child.alpha_idx, child_hits));
+                        }
+                        truncated_children.push(child.name.clone());
+                        for rest in &exec_order[exec_idx + 1..] {
+                            unsearched_children.push(rest.name.clone());
+                        }
+                        stop_reason = Some(reason);
+                        break;
+                    }
+
+                    let all_text_paths = index.text_only_paths(None);
+                    let mut filtered_text: Vec<&str> = Vec::new();
+                    for rel in all_text_paths {
+                        let rel_str = rel.as_str();
+                        let qualified = format!("{}/{rel_str}", child.name);
+                        if params
+                            .path_filter
+                            .as_deref()
+                            .is_none_or(|f| qualified.contains(f))
+                        {
+                            any_path_matched_filter = true;
+                            if !excluded(&qualified) && included(&qualified) {
+                                filtered_text.push(rel_str);
+                            }
+                        }
+                    }
+
+                    let outcome = astrolabe_core::text_search::search_files_cancellable(
+                        &child.root,
+                        &filtered_text,
+                        &text_matcher,
+                        TEXT_SEARCH_MAX_FILE_BYTES,
+                        !counting,
+                        Some(deadline),
+                        cancel.as_deref(),
+                    );
+                    let collect_stop = collect_cross_child_text_hits(
+                        &child.root,
+                        &child.name,
+                        &filtered_text,
+                        outcome.hits,
+                        &params,
+                        &plan,
+                        counting,
+                        strings_are_code,
+                        HIT_CAP,
+                        deadline,
+                        cancel.as_deref(),
+                        &mut total_hits,
+                        &mut skipped,
+                        &mut unlexed,
+                        &mut child_hits,
+                    );
+                    if !child_hits.is_empty() {
+                        per_child_hits.push((child.alpha_idx, child_hits));
+                    }
+
+                    let text_stop = if outcome.cancelled
+                        || collect_stop == CrossCollectStop::Cancelled
+                        || is_cancelled()
+                    {
+                        Some("cancelled")
+                    } else if outcome.timed_out
+                        || collect_stop == CrossCollectStop::TimedOut
+                        || std::time::Instant::now() >= deadline
+                    {
+                        Some("timeout")
+                    } else if collect_stop == CrossCollectStop::HitCap {
+                        Some("hit_cap")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = text_stop {
+                        truncated_children.push(child.name.clone());
+                        for rest in &exec_order[exec_idx + 1..] {
+                            unsearched_children.push(rest.name.clone());
+                        }
+                        stop_reason = Some(reason);
+                        break;
+                    }
+                    children_indexed += 1;
+                }
+                ChildSource::OnDisk => {
+                    let share = (remaining_files / remaining_cold_children.max(1)).max(1);
+                    let child_file_limit = remaining_files.min(share.max(file_floor));
+                    remaining_cold_children = remaining_cold_children.saturating_sub(1);
+
+                    let code_max_file_bytes =
+                        astrolabe_core::scan::ScanOptions::default().max_file_bytes;
+                    let scan_opts = astrolabe_core::scan::ScanOptions {
+                        max_file_bytes: code_max_file_bytes.max(TEXT_SEARCH_MAX_FILE_BYTES),
+                        ..astrolabe_core::scan::ScanOptions::default()
+                    };
+                    let scanned = astrolabe_core::scan::scan_candidates_bounded(
+                        &child.root,
+                        &scan_opts,
+                        child_file_limit,
+                        Some(deadline),
+                        cancel.as_deref(),
+                    );
+                    remaining_files = remaining_files.saturating_sub(scanned.files.len());
+
+                    if scanned.cancelled || is_cancelled() {
+                        truncated_children.push(child.name.clone());
+                        for rest in &exec_order[exec_idx + 1..] {
+                            unsearched_children.push(rest.name.clone());
+                        }
+                        stop_reason = Some("cancelled");
+                        break;
+                    }
+                    if scanned.timed_out || std::time::Instant::now() >= deadline {
+                        truncated_children.push(child.name.clone());
+                        for rest in &exec_order[exec_idx + 1..] {
+                            unsearched_children.push(rest.name.clone());
+                        }
+                        stop_reason = Some("timeout");
+                        break;
+                    }
+
+                    let mut filtered_rels: Vec<&str> = Vec::new();
+                    for rel in &scanned.files {
+                        let rel_str = rel.as_str();
+                        let qualified = format!("{}/{rel_str}", child.name);
+                        if params
+                            .path_filter
+                            .as_deref()
+                            .is_none_or(|f| qualified.contains(f))
+                        {
+                            any_path_matched_filter = true;
+                            if !excluded(&qualified) && included(&qualified) {
+                                filtered_rels.push(rel_str);
+                            }
+                        }
+                    }
+
+                    // Match `ChildSource::Indexed` per-file size gates: supported
+                    // code files use `ScanOptions::default().max_file_bytes`, and
+                    // non-code text files use `TEXT_SEARCH_MAX_FILE_BYTES`, while
+                    // merging hits back in deterministic `filtered_rels` order.
+                    let mut code_indices: Vec<usize> = Vec::new();
+                    let mut code_rels: Vec<&str> = Vec::new();
+                    let mut text_indices: Vec<usize> = Vec::new();
+                    let mut text_rels: Vec<&str> = Vec::new();
+                    for (idx, &rel) in filtered_rels.iter().enumerate() {
+                        if astrolabe_core::Language::from_path(&RelPath::new(rel)).is_some() {
+                            code_indices.push(idx);
+                            code_rels.push(rel);
+                        } else {
+                            text_indices.push(idx);
+                            text_rels.push(rel);
+                        }
+                    }
+
+                    let mut merged_hits: Vec<(usize, Vec<astrolabe_core::text_search::TextHit>)> =
+                        Vec::new();
+                    let mut search_cancelled = false;
+                    let mut search_timed_out = false;
+                    if !code_rels.is_empty() {
+                        let code_outcome = astrolabe_core::text_search::search_files_cancellable(
+                            &child.root,
+                            &code_rels,
+                            &text_matcher,
+                            code_max_file_bytes,
+                            !counting,
+                            Some(deadline),
+                            cancel.as_deref(),
+                        );
+                        search_cancelled |= code_outcome.cancelled;
+                        search_timed_out |= code_outcome.timed_out;
+                        merged_hits.extend(
+                            code_outcome
+                                .hits
+                                .into_iter()
+                                .map(|(i, h)| (code_indices[i], h)),
+                        );
+                    }
+                    if !search_cancelled && !search_timed_out && !text_rels.is_empty() {
+                        let text_outcome = astrolabe_core::text_search::search_files_cancellable(
+                            &child.root,
+                            &text_rels,
+                            &text_matcher,
+                            TEXT_SEARCH_MAX_FILE_BYTES,
+                            !counting,
+                            Some(deadline),
+                            cancel.as_deref(),
+                        );
+                        search_cancelled |= text_outcome.cancelled;
+                        search_timed_out |= text_outcome.timed_out;
+                        merged_hits.extend(
+                            text_outcome
+                                .hits
+                                .into_iter()
+                                .map(|(i, h)| (text_indices[i], h)),
+                        );
+                    }
+                    merged_hits.sort_by_key(|(orig_idx, _)| *orig_idx);
+
+                    let mut child_hits: Vec<SearchHit> = Vec::new();
+                    let collect_stop = collect_cross_child_text_hits(
+                        &child.root,
+                        &child.name,
+                        &filtered_rels,
+                        merged_hits,
+                        &params,
+                        &plan,
+                        counting,
+                        strings_are_code,
+                        HIT_CAP,
+                        deadline,
+                        cancel.as_deref(),
+                        &mut total_hits,
+                        &mut skipped,
+                        &mut unlexed,
+                        &mut child_hits,
+                    );
+                    if !child_hits.is_empty() {
+                        per_child_hits.push((child.alpha_idx, child_hits));
+                    }
+
+                    if search_cancelled
+                        || collect_stop == CrossCollectStop::Cancelled
+                        || is_cancelled()
+                    {
+                        truncated_children.push(child.name.clone());
+                        for rest in &exec_order[exec_idx + 1..] {
+                            unsearched_children.push(rest.name.clone());
+                        }
+                        stop_reason = Some("cancelled");
+                        break;
+                    }
+                    if search_timed_out
+                        || collect_stop == CrossCollectStop::TimedOut
+                        || std::time::Instant::now() >= deadline
+                    {
+                        truncated_children.push(child.name.clone());
+                        for rest in &exec_order[exec_idx + 1..] {
+                            unsearched_children.push(rest.name.clone());
+                        }
+                        stop_reason = Some("timeout");
+                        break;
+                    }
+                    if collect_stop == CrossCollectStop::HitCap {
+                        truncated_children.push(child.name.clone());
+                        for rest in &exec_order[exec_idx + 1..] {
+                            unsearched_children.push(rest.name.clone());
+                        }
+                        stop_reason = Some("hit_cap");
+                        break;
+                    }
+                    if scanned.truncated {
+                        truncated_children.push(child.name.clone());
+                        stop_reason.get_or_insert("file_cap");
+                        if remaining_files == 0 {
+                            for rest in &exec_order[exec_idx + 1..] {
+                                unsearched_children.push(rest.name.clone());
+                            }
+                            break;
+                        }
+                    } else {
+                        children_on_disk += 1;
+                    }
+                }
+            }
+        }
+
+        truncated_children.sort();
+        unsearched_children.sort();
+
+        // Deterministic merge: alphabetical child order regardless of resident
+        // vs on-disk execution order.
+        per_child_hits.sort_by_key(|(alpha_idx, _)| *alpha_idx);
+        let mut matches: Vec<SearchHit> = Vec::with_capacity(total_hits);
+        for (_, bucket) in per_child_hits {
+            matches.extend(bucket);
+        }
+
+        let complete = truncated_children.is_empty()
+            && unsearched_children.is_empty()
+            && stop_reason.is_none();
+        let children_searched = children_indexed + children_on_disk;
+        let non_git_dirs = non_git_sibling_dirs(&self.root, &dispatch.children);
+        let non_git_note = format_non_git_sibling_note(&non_git_dirs);
+
+        if complete
+            && params.path_filter.is_some()
+            && !any_path_matched_filter
+            && excluded_children_count == 0
+        {
+            let filter = params.path_filter.as_deref().unwrap_or("");
+            let mut msg = format!(
+                "path_filter '{filter}' matches no path across the {children_total} sub-repos (case-sensitive path substring against <sub-repo>/<rel>, not a glob). Keep index_root unchanged; correct or omit path_filter."
+            );
+            if !non_git_note.is_empty() {
+                msg.push('\n');
+                msg.push_str(non_git_note.trim_end());
+            }
+            return self.finish_at(&self.root, text_error(msg));
+        }
+
+        let excluded_suffix = if excluded_children_count > 0 {
+            format!(", {excluded_children_count} excluded")
+        } else {
+            String::new()
+        };
+        let confidence_str = if complete { "exact" } else { "partial" };
+        let conf = if complete {
+            format!(
+                "confidence: exact (cross-child search across {children_searched}/{children_total} sub-repos: {children_indexed} indexed, {children_on_disk} on-disk{excluded_suffix})\n"
+            )
+        } else {
+            let reason = stop_reason.unwrap_or("incomplete");
+            format!(
+                "confidence: partial (cross-child search incomplete: {children_searched}/{children_total} sub-repos complete [{children_indexed} indexed, {children_on_disk} on-disk{excluded_suffix}]; stopped: {reason})\n"
+            )
+        };
+        let incomplete_note = if complete {
+            String::new()
+        } else {
+            let mut note = String::from("Warning: cross-child search incomplete.");
+            if !truncated_children.is_empty() {
+                note.push_str(&format!(
+                    " Truncated: {}.",
+                    format_name_list(&truncated_children, 8)
+                ));
+            }
+            if !unsearched_children.is_empty() {
+                note.push_str(&format!(
+                    " Unsearched ({}): {}.",
+                    unsearched_children.len(),
+                    format_name_list(&unsearched_children, 8)
+                ));
+            }
+            note.push('\n');
+            note
+        };
+        let skip_note = if params.skip_comments {
+            let mut note = format!(
+                "skip_comments: skipped {skipped} hits in comments/strings/docs; they are not listed below.\n"
+            );
+            if !unlexed.is_empty() {
+                let kinds: Vec<&str> = unlexed.iter().map(String::as_str).collect();
+                note.push_str(&format!(
+                    "Note: {}-type comments not skipped (no lexer); hits may still include comment/string occurrences.\n",
+                    kinds.join(", ")
+                ));
+            }
+            note
+        } else {
+            String::new()
+        };
+
+        let clamped_budget = clamp_budget(params.budget_tokens);
+        let remaining = clamped_budget.saturating_sub(SEARCH_HEADER_TOKENS);
+        let total = matches.len();
+        let offset = params.offset.min(total);
+        let mode_header = render_search_mode_header(params.regex, &params.query, regex_downgraded);
+        let base_structured = || {
+            json!({
+                "confidence": confidence_str,
+                "cross_child": true,
+                "complete": complete,
+                "children_total": children_total,
+                "children_searched": children_searched,
+                "children_indexed": children_indexed,
+                "children_on_disk": children_on_disk,
+                "children_excluded": excluded_children_count,
+                "truncated_children": truncated_children,
+                "unsearched_children": unsearched_children,
+                "stop_reason": stop_reason,
+                "non_git_sibling_dirs": non_git_dirs,
+                "budget_tokens": params.budget_tokens,
+            })
+        };
+
+        if counting {
+            let _ = self.next_call();
+            let mut body = format!(
+                "{conf}{mode_header}{}",
+                render_search_counts(
+                    &matches,
+                    params.aggregate.as_deref(),
+                    params.offset,
+                    complete
+                ),
+            );
+            body.push_str(&incomplete_note);
+            body.push_str(&skip_note);
+            body.push_str(&non_git_note);
+            let mut structured = base_structured();
+            if let Some(obj) = structured.as_object_mut() {
+                obj.insert("counts_only".into(), json!(true));
+                obj.insert("total".into(), json!(total));
+                obj.insert(
+                    "files".into(),
+                    json!(matches
+                        .iter()
+                        .map(|m| m.path.as_str())
+                        .collect::<BTreeSet<_>>()
+                        .len()),
+                );
+            }
+            return self.result_on(
+                &self.root,
+                "search_code",
+                body,
+                structured,
+                Some(params.budget_tokens),
+            );
+        }
+
+        let enclosing = |hit: &SearchHit| -> Option<CodeSymbol> {
+            if hit.text_only {
+                return None;
+            }
+            let (child_name, rel) = hit.path.split_once('/')?;
+            let (_, index) = indexed_children.get(child_name)?;
+            enclosing_symbol(index, rel, hit.line)
+        };
+
+        let mut cold_line_cache: HashMap<String, Option<Arc<CachedLines>>> = HashMap::new();
+        let mut load_qualified_lines =
+            |qualified: &str, prefer_index: bool| -> Option<Arc<CachedLines>> {
+                let (child_name, rel) = qualified.split_once('/')?;
+                if prefer_index {
+                    if let Some((session, index)) = indexed_children.get(child_name) {
+                        if let Some((lines, _)) = index.cached_lines(&session.file_cache, rel) {
+                            return Some(lines);
+                        }
+                    }
+                }
+                if let Some(cached) = cold_line_cache.get(qualified) {
+                    return cached.clone();
+                }
+                let child_root = child_roots.get(child_name)?;
+                let loaded = astrolabe_core::text::read_source(&child_root.join(rel))
+                    .ok()
+                    .map(|text| Arc::new(CachedLines::from_text(text)));
+                cold_line_cache.insert(qualified.to_string(), loaded.clone());
+                loaded
+            };
+
+        let auto_group = params.group.is_none()
+            && params.context_lines.is_none()
+            && !params.page
+            && params.offset == 0
+            && total > smart_body_max_hits()
+            && total <= broad_hits()
+            && matches
+                .iter()
+                .map(|m| m.path.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+                > 3;
+        if ((params.group == Some(true) && params.offset == 0) || auto_group) && total > 0 {
+            let (grouped, shown, folded_tests) = render_grouped_hits_with(
+                &matches,
+                remaining,
+                self.once("search_code.group_legend"),
+                true,
+                &enclosing,
+                &mut |qualified| load_qualified_lines(qualified, true),
+            );
+            let mut body = format!("{conf}{mode_header}grouped=true total={total} shown={shown}\n");
+            body.push_str(&grouped);
+            body.push_str(&grouped_closure_line_with_completeness(
+                &matches,
+                shown,
+                folded_tests,
+                complete,
+            ));
+            body.push_str(&incomplete_note);
+            body.push_str(&self.many_hits_once(total));
+            body.push_str(&skip_note);
+            body.push_str(&non_git_note);
+            let mut structured = base_structured();
+            if let Some(obj) = structured.as_object_mut() {
+                obj.insert("grouped".into(), json!(true));
+                obj.insert("total".into(), json!(total));
+                obj.insert("shown".into(), json!(shown));
+            }
+            return self.result_on(
+                &self.root,
+                "search_code",
+                body,
+                structured,
+                Some(params.budget_tokens),
+            );
+        }
+
+        let broad = total > broad_hits()
+            && params.offset == 0
+            && !params.page
+            && params.context_lines.is_none();
+        if broad {
+            let mut body = format!("{conf}{mode_header}");
+            let mut defs: HashMap<&str, Option<std::collections::HashSet<u32>>> = HashMap::new();
+            let ranked = rank_broad_hits_with(&matches, true, |qualified, line| {
+                defs.entry(qualified)
+                    .or_insert_with(|| {
+                        let (child_name, rel) = qualified.split_once('/')?;
+                        let (_, index) = indexed_children.get(child_name)?;
+                        let f = index.file_id(rel)?;
+                        Some(
+                            index
+                                .file_symbols(f)
+                                .filter(|s| {
+                                    !matches!(
+                                        s.kind,
+                                        astrolabe_core::SymbolKind::Variable
+                                            | astrolabe_core::SymbolKind::Field
+                                            | astrolabe_core::SymbolKind::Const
+                                    )
+                                })
+                                .map(|s| s.start_line)
+                                .collect(),
+                        )
+                    })
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&line))
+            });
+            let preview_budget = remaining / 2;
+            let mut preview = String::new();
+            let mut shown_preview = 0;
+            for hit in ranked.iter().take(BROAD_PREVIEW_HITS) {
+                let line = format!("@{}:{} {}\n", hit.path, hit.line, hit.text);
+                if estimate_tokens(&preview) + estimate_tokens(&line) > preview_budget {
+                    break;
+                }
+                preview.push_str(&line);
+                shown_preview += 1;
+            }
+            body.push_str(&format!(
+                "shown={shown_preview} omitted={} truncated=true total={total} offset=0 summary=true\n",
+                total - shown_preview
+            ));
+            body.push_str(&render_search_summary(
+                &matches,
+                params.path_filter.as_deref(),
+            ));
+            if shown_preview > 0 {
+                body.push_str(&format!(
+                    "Top {shown_preview} hits (def lines first, test files later; not the full set):\n{preview}"
+                ));
+            }
+            body.push_str(&closure_line_with_completeness(
+                &matches,
+                shown_preview,
+                0,
+                true,
+                complete,
+            ));
+            body.push_str(&incomplete_note);
+            body.push_str(&self.many_hits_once(total));
+            body.push_str(&skip_note);
+            body.push_str(&non_git_note);
+            let mut structured = base_structured();
+            if let Some(obj) = structured.as_object_mut() {
+                obj.insert("summary".into(), json!(true));
+                obj.insert("preview_shown".into(), json!(shown_preview));
+                obj.insert("total".into(), json!(total));
+                obj.insert("truncated".into(), json!(true));
+                obj.insert("next_offset".into(), json!(0));
+            }
+            return self.result_on(
+                &self.root,
+                "search_code",
+                body,
+                structured,
+                Some(params.budget_tokens),
+            );
+        }
+
+        let context = search_context_lines(params.context_lines, total);
+        let mut file_lines = |hit: &SearchHit| -> Option<Arc<CachedLines>> {
+            load_qualified_lines(&hit.path, !hit.text_only)
+        };
+
+        let smart = params.context_lines.is_none()
+            && offset == 0
+            && total > 0
+            && total <= smart_body_max_hits();
+        let dedup = session_dedup_enabled(params.dedup);
+        let call = self.next_call();
+        let mut pending: Vec<(PathBuf, String, u32, u32, u64)> = Vec::new();
+        let mut seen = |qualified: &str, start: u32, end: u32| -> Option<u64> {
+            let (child_name, rel) = qualified.split_once('/')?;
+            let (session, index) = indexed_children.get(child_name)?;
+            let generation = index.generation();
+            let key = format!("{}|{rel}:{start}-{end}", session.root.display());
+            let earlier = self.lookup_sent(&key, dedup, generation);
+            if earlier.is_none() {
+                pending.push((
+                    session.root.clone(),
+                    rel.to_string(),
+                    start,
+                    end,
+                    generation,
+                ));
+            }
+            earlier
+        };
+        let smart_rendered = if smart {
+            render_symbol_hits(
+                &matches,
+                remaining,
+                context,
+                &enclosing,
+                &mut file_lines,
+                &mut seen,
+            )
+        } else {
+            None
+        };
+        if smart_rendered.is_some() {
+            for (child_root, rel, start, end, generation) in &pending {
+                self.commit_sent(child_root, rel, (*start, *end), *generation, call);
+            }
+        }
+        let bodies = smart_rendered.as_ref().is_some_and(|(_, used)| *used);
+        let (rendered, shown) = match smart_rendered {
+            Some((text, _)) => (text, total),
+            None => render_search_hits(&matches[offset..], context, remaining, &mut file_lines),
+        };
+        let omitted = total - offset - shown;
+        let truncated = omitted > 0;
+        let next_offset = truncated.then_some(offset + shown);
+        let mode = if params.regex { "regex" } else { "literal" };
+
+        let mut body = format!("{conf}{mode_header}");
+        body.push_str(&render_search_page_status(
+            total,
+            offset,
+            shown,
+            omitted,
+            clamped_budget,
+            params.offset,
+        ));
+        if bodies && self.once("search_code.bodies_legend") {
+            body.push_str("Context: whole enclosing function/type given (`── kind name · path:start-end ──`, `  line| source`, hit lines as `@path:line`); no need to Read again.\n");
+        } else if !bodies && context > 0 && shown > 0 && self.once("search_code.context_legend") {
+            body.push_str(&format!(
+                "Context: {context} lines around each hit (`  line| source`); overlapping windows in the same file are merged.\n"
+            ));
+        }
+        body.push_str(&rendered);
+        if !matches.is_empty() {
+            body.push_str(&closure_line_with_completeness(
+                &matches, shown, offset, false, complete,
+            ));
+            body.push_str(&self.many_hits_once(total));
+        } else {
+            body.push_str("(no matching code lines)\n");
+            if params.case_sensitive.is_none() && plan.sensitive && !params.regex {
+                body.push_str(
+                    "Smart-case was case-sensitive; pass case_sensitive=false to ignore case.\n",
+                );
+            }
+        }
+        body.push_str(&incomplete_note);
+        body.push_str(&skip_note);
+        body.push_str(&non_git_note);
+
+        let mut structured = base_structured();
+        if let Some(obj) = structured.as_object_mut() {
+            obj.insert("mode".into(), json!(mode));
+            obj.insert("matches".into(), json!(total));
+            obj.insert("total".into(), json!(total));
+            obj.insert("offset".into(), json!(offset));
+            obj.insert("next_offset".into(), json!(next_offset));
+            obj.insert("shown".into(), json!(shown));
+            obj.insert("omitted".into(), json!(omitted));
+            obj.insert("truncated".into(), json!(truncated));
+            obj.insert("context_lines".into(), json!(context));
+            obj.insert("bodies".into(), json!(bodies));
+        }
+        self.result_on(
+            &self.root,
+            "search_code",
+            body,
+            structured,
+            Some(params.budget_tokens),
+        )
     }
 
     fn search_code_inner(&self, mut params: SearchParams) -> CallToolResult {
@@ -4909,7 +6290,12 @@ impl AstrolabeServer {
                     let body = format!(
                         "{conf}{}{}",
                         render_search_mode_header(params.regex, &params.query, regex_downgraded),
-                        render_search_counts(&matches, params.aggregate.as_deref(), params.offset),
+                        render_search_counts(
+                            &matches,
+                            params.aggregate.as_deref(),
+                            params.offset,
+                            true,
+                        ),
                     ) + &variant_note
                         + &skip_note;
                     return self.result_on(
@@ -5744,6 +7130,11 @@ impl AstrolabeServer {
 #[tool_handler]
 impl ServerHandler for AstrolabeServer {
     fn get_info(&self) -> ServerConfig {
+        let children: &[PathBuf] = self
+            .dispatch
+            .as_ref()
+            .map(|d| d.children.as_slice())
+            .unwrap_or(&[]);
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -5752,9 +7143,10 @@ impl ServerHandler for AstrolabeServer {
         )
         .with_protocol_version(ProtocolVersion::V_2026_07_28)
         .with_server_info(Implementation::new("astrolabe", env!("CARGO_PKG_VERSION")))
-        .with_instructions(crate::instructions::connection_instructions(
+        .with_instructions(crate::instructions::connection_instructions_for_workspace(
             &self.context.name,
             &self.root,
+            children,
         ))
     }
 
@@ -13821,5 +15213,1215 @@ mod mcp_routing_tests {
             "cancel did not interrupt with_index_barrier promptly: {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_child_search_completeness_across_ready_cold_and_building() {
+        let parent = tmp("cross_complete");
+        let children: Vec<PathBuf> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|n| parent.join(n))
+            .collect();
+        for (dir, name) in children.iter().zip(["alpha", "beta", "gamma"]) {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(
+                dir.join("src").join("lib.rs"),
+                format!("pub fn fn_{name}() -> &'static str {{\n    \"cross_needle_token_{name}\"\n}}\n"),
+            )
+            .unwrap();
+        }
+        let mut server = AstrolabeServer::with_multi_project_knobs(
+            parent.clone(),
+            children.clone(),
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.structured_output = true;
+        server.start_indexing();
+
+        // Make `beta` resident Ready (executes before cold children).
+        let beta_ready =
+            until_ready(|| server.find_symbol(Parameters(sym("fn_beta", Some("beta"), None))));
+        assert!(beta_ready.contains("fn_beta"), "{beta_ready}");
+
+        // Insert a `Building` session for `gamma` (without indexing it) so it falls back to OnDisk.
+        let gamma_canon = std::fs::canonicalize(&children[2]).unwrap();
+        let gamma_session = RootSession::new(gamma_canon.clone(), quiet_knobs(), 8 << 20);
+        server
+            .dispatch
+            .as_ref()
+            .unwrap()
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(gamma_canon, gamma_session);
+
+        // `alpha` stays completely cold (no session at all).
+        let res = server.search_code(Parameters(SearchParams {
+            context_lines: Some(0),
+            ..search_params("cross_needle_token")
+        }));
+        assert_ne!(res.is_error, Some(true));
+        let out = text(&res);
+        assert!(
+            out.starts_with(&format!(
+                "index_root: {}",
+                astrolabe_core::paths::display_path(&std::fs::canonicalize(&parent).unwrap())
+            )),
+            "cross-child index_root must be workspace parent: {out}"
+        );
+        let pos_a = out
+            .find("alpha/src/lib.rs")
+            .unwrap_or_else(|| panic!("missing alpha hit: {out}"));
+        let pos_b = out
+            .find("beta/src/lib.rs")
+            .unwrap_or_else(|| panic!("missing beta hit: {out}"));
+        let pos_g = out
+            .find("gamma/src/lib.rs")
+            .unwrap_or_else(|| panic!("missing gamma hit: {out}"));
+        assert!(
+            pos_a < pos_b && pos_b < pos_g,
+            "hits must be merged in deterministic alphabetical child order: {out}"
+        );
+
+        let structured = res.structured_content.as_ref().expect("structured_content");
+        assert_eq!(structured.get("cross_child"), Some(&json!(true)));
+        assert_eq!(structured.get("complete"), Some(&json!(true)));
+        assert_eq!(structured.get("confidence"), Some(&json!("exact")));
+        assert_eq!(structured.get("children_total"), Some(&json!(3)));
+        assert_eq!(structured.get("children_searched"), Some(&json!(3)));
+        assert_eq!(structured.get("children_indexed"), Some(&json!(1)));
+        assert_eq!(structured.get("children_on_disk"), Some(&json!(2)));
+        assert_eq!(structured.get("truncated_children"), Some(&json!([])));
+        assert_eq!(structured.get("unsearched_children"), Some(&json!([])));
+        assert_eq!(structured.get("stop_reason"), Some(&Value::Null));
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_search_has_zero_side_effects_on_residency_and_disk() {
+        let parent = tmp("cross_zero_side_effects");
+        let names = ["alpha", "beta", "gamma", "delta"];
+        let children: Vec<PathBuf> = names.iter().map(|n| parent.join(n)).collect();
+        for (dir, name) in children.iter().zip(names) {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(
+                dir.join("src").join("lib.rs"),
+                format!("pub fn fn_{name}() {{ let _ = \"shared_side_effect_token\"; }}\n"),
+            )
+            .unwrap();
+        }
+        let mut knobs = quiet_knobs();
+        knobs.resident_roots = 1;
+        let mut server = AstrolabeServer::with_multi_project_knobs(
+            parent.clone(),
+            children.clone(),
+            knobs,
+            8 << 20,
+        );
+        server.structured_output = false;
+        server.start_indexing();
+
+        // Activate `alpha` as the sole resident.
+        let alpha_ready =
+            until_ready(|| server.find_symbol(Parameters(sym("fn_alpha", Some("alpha"), None))));
+        assert!(alpha_ready.contains("fn_alpha"), "{alpha_ready}");
+
+        let out = text(&server.search_code(Parameters(SearchParams {
+            context_lines: Some(0),
+            ..search_params("shared_side_effect_token")
+        })));
+        for name in names {
+            assert!(
+                out.contains(&format!("{name}/src/lib.rs")),
+                "missing hit for {name}: {out}"
+            );
+        }
+
+        let dispatch = server.dispatch.as_ref().unwrap();
+        let alpha_canon = std::fs::canonicalize(&children[0]).unwrap();
+        {
+            let disp = dispatch.dispatcher.lock().unwrap();
+            assert_eq!(
+                disp.sole_resident(),
+                Some(alpha_canon.as_path()),
+                "alpha must remain the sole resident"
+            );
+        }
+        {
+            let sessions = dispatch.sessions.lock().unwrap();
+            assert_eq!(
+                sessions.len(),
+                1,
+                "no new sessions may be created by cross-child search: {:?}",
+                sessions.keys().collect::<Vec<_>>()
+            );
+            assert!(sessions.contains_key(&alpha_canon));
+        }
+        for cold in &children[1..] {
+            assert!(
+                !cold.join(".astrolabe").join("index.redb").exists(),
+                "cold child {} must not create .astrolabe/index.redb",
+                cold.display()
+            );
+        }
+        assert!(
+            !parent.join(".astrolabe").join("index.redb").exists(),
+            "parent must not create .astrolabe/index.redb"
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_sole_resident_and_star_routing() {
+        let (server, parent) = multi_server(&["alpha", "beta"]);
+
+        // Make `alpha` the sole resident.
+        let ready = until_ready(|| {
+            server.find_symbol(Parameters(sym("handler_alpha", Some("alpha"), None)))
+        });
+        assert!(ready.contains("handler_alpha"), "{ready}");
+
+        // Non-search tool still uses sole_resident when root is omitted.
+        let sym_default =
+            until_ready(|| server.find_symbol(Parameters(sym("handler_alpha", None, None))));
+        assert!(sym_default.contains("handler_alpha"), "{sym_default}");
+        assert!(
+            sym_default.starts_with(&format!("index_root: {}", parent.join("alpha").display())),
+            "{sym_default}"
+        );
+
+        // search_code with root=None bypasses sole_resident and searches both alpha and beta.
+        let all_omitted = text(&server.search_code(Parameters(SearchParams {
+            context_lines: Some(0),
+            ..search_params("shared")
+        })));
+        assert!(
+            all_omitted.contains("alpha/src/lib.rs") && all_omitted.contains("beta/src/lib.rs"),
+            "omitted root must search all sub-repos: {all_omitted}"
+        );
+
+        // search_code with root="*" searches both alpha and beta.
+        let all_star = text(&server.search_code(Parameters(SearchParams {
+            root: Some("*".into()),
+            context_lines: Some(0),
+            ..search_params("shared")
+        })));
+        assert!(
+            all_star.contains("alpha/src/lib.rs") && all_star.contains("beta/src/lib.rs"),
+            "root=\"*\" must search all sub-repos: {all_star}"
+        );
+
+        // search_code with explicit root="alpha" searches only alpha.
+        let only_alpha_root = text(&server.search_code(Parameters(SearchParams {
+            root: Some("alpha".into()),
+            context_lines: Some(0),
+            ..search_params("shared")
+        })));
+        assert!(
+            only_alpha_root.starts_with(&format!("index_root: {}", parent.join("alpha").display())),
+            "{only_alpha_root}"
+        );
+        assert!(!only_alpha_root.contains("beta/"), "{only_alpha_root}");
+
+        // search_code with path_filter="alpha/src" routes to alpha only.
+        let only_alpha_pf = text(&server.search_code(Parameters(SearchParams {
+            path_filter: Some("alpha/src".into()),
+            context_lines: Some(0),
+            ..search_params("shared")
+        })));
+        assert!(
+            only_alpha_pf.starts_with(&format!("index_root: {}", parent.join("alpha").display())),
+            "{only_alpha_pf}"
+        );
+        assert!(!only_alpha_pf.contains("beta/"), "{only_alpha_pf}");
+
+        // Single-repo search_code(root="*") succeeds normally as a no-op.
+        let single_dir = tmp("single_star");
+        std::fs::create_dir_all(single_dir.join(".git")).unwrap();
+        std::fs::write(single_dir.join("main.rs"), "pub fn star_ok() {}\n").unwrap();
+        let mut single =
+            AstrolabeServer::new_with_knobs(single_dir.clone(), quiet_knobs(), 8 << 20);
+        single.structured_output = false;
+        let index = crate::index::build(&single_dir).expect("single index");
+        *single.primary.state.write().unwrap() = IndexState::Ready(Arc::new(index));
+        let single_out = text(&single.search_code(Parameters(SearchParams {
+            root: Some("*".into()),
+            context_lines: Some(0),
+            ..search_params("star_ok")
+        })));
+        assert!(single_out.contains("main.rs:1"), "{single_out}");
+
+        single.stop_watching();
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&single_dir);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_paths_round_trip_to_find_symbol_and_find_refs() {
+        let (server, parent) = multi_server(&["alpha", "beta"]);
+
+        let search_out = text(&server.search_code(Parameters(SearchParams {
+            context_lines: Some(0),
+            ..search_params("handler_beta")
+        })));
+        assert!(search_out.contains("beta/src/lib.rs"), "{search_out}");
+
+        // Pass `<child>/<rel>` directly to find_symbol(path_filter=...) without `root`.
+        let sym_out = until_ready(|| {
+            server.find_symbol(Parameters(sym(
+                "handler_beta",
+                None,
+                Some("beta/src/lib.rs"),
+            )))
+        });
+        assert!(
+            sym_out.starts_with(&format!("index_root: {}", parent.join("beta").display())),
+            "find_symbol must route via <child>/<rel>: {sym_out}"
+        );
+        assert!(sym_out.contains("handler_beta"), "{sym_out}");
+
+        // Pass `<child>/<rel>` directly to find_refs(path=...) without `root`.
+        let refs_out = until_ready(|| {
+            server.find_refs(Parameters(crate::precise_tools::FindRefsParams {
+                root: None,
+                index_root: None,
+                symbol: "handler_beta".into(),
+                path: Some("beta/src/lib.rs".into()),
+                line: None,
+                character: None,
+                budget_tokens: 500,
+                offset: None,
+                dry_run_rename: None,
+            }))
+        });
+        assert!(
+            refs_out.starts_with(&format!("index_root: {}", parent.join("beta").display())),
+            "find_refs must route via <child>/<rel>: {refs_out}"
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_parameter_matrix() {
+        let parent = tmp("cross_matrix");
+        let alpha = parent.join("alpha");
+        let beta = parent.join("beta");
+        for dir in [&alpha, &beta] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir_all(dir.join("docs")).unwrap();
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        std::fs::write(
+            alpha.join("src").join("lib.rs"),
+            "// matrix_tok in comment\npub fn alpha_fn() {\n    let before = 1;\n    let x = \"matrix_tok_1\";\n    let after = 2;\n    let y = \"Matrix_Tok_Upper\";\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            alpha.join("docs").join("guide.md"),
+            "Documentation mentions matrix_tok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            beta.join("src").join("lib.rs"),
+            "// matrix_tok comment in beta\npub fn beta_fn() {\n    let b1 = 10;\n    let z = \"matrix_tok_2\";\n    let b2 = 20;\n}\n",
+        )
+        .unwrap();
+
+        let mut server = AstrolabeServer::with_multi_project_knobs(
+            parent.clone(),
+            vec![alpha.clone(), beta.clone()],
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.structured_output = true;
+        server.start_indexing();
+
+        // Make alpha resident, leave beta cold.
+        let _ =
+            until_ready(|| server.find_symbol(Parameters(sym("alpha_fn", Some("alpha"), None))));
+
+        // 1. regex=true
+        let regex_out = text(&server.search_code(Parameters(SearchParams {
+            regex: true,
+            context_lines: Some(0),
+            ..search_params("matrix_tok_[12]")
+        })));
+        assert!(
+            regex_out.contains("alpha/src/lib.rs") && regex_out.contains("beta/src/lib.rs"),
+            "regex should match across both children: {regex_out}"
+        );
+
+        // 2. case_sensitive + 0-hit smart-case hint
+        let smart_miss = text(&server.search_code(Parameters(SearchParams {
+            context_lines: Some(0),
+            ..search_params("MATRIX_TOK_UPPER")
+        })));
+        assert!(
+            smart_miss.contains("Smart-case was case-sensitive; pass case_sensitive=false"),
+            "expected smart-case hint on 0-hit uppercase query: {smart_miss}"
+        );
+        let ci_hit = text(&server.search_code(Parameters(SearchParams {
+            case_sensitive: Some(false),
+            context_lines: Some(0),
+            ..search_params("MATRIX_TOK_UPPER")
+        })));
+        assert!(ci_hit.contains("alpha/src/lib.rs"), "{ci_hit}");
+
+        // 3. path_filter non-child substring + zero-match error
+        let pf_out = text(&server.search_code(Parameters(SearchParams {
+            path_filter: Some("src/lib.rs".into()),
+            context_lines: Some(0),
+            ..search_params("matrix_tok")
+        })));
+        assert!(
+            pf_out.contains("alpha/src/lib.rs") && pf_out.contains("beta/src/lib.rs"),
+            "{pf_out}"
+        );
+        assert!(!pf_out.contains("guide.md"), "{pf_out}");
+
+        let pf_err = server.search_code(Parameters(SearchParams {
+            path_filter: Some("no_such_dir_anywhere".into()),
+            ..search_params("matrix_tok")
+        }));
+        assert_eq!(pf_err.is_error, Some(true));
+        assert!(
+            text(&pf_err).contains("matches no path across"),
+            "{}",
+            text(&pf_err)
+        );
+
+        // 4. glob
+        let glob_md = text(&server.search_code(Parameters(SearchParams {
+            glob: Some("*.md".into()),
+            context_lines: Some(0),
+            ..search_params("matrix_tok")
+        })));
+        assert!(glob_md.contains("alpha/docs/guide.md"), "{glob_md}");
+        assert!(!glob_md.contains("lib.rs"), "{glob_md}");
+
+        // 5. exclude=["beta"]
+        let excl_out = server.search_code(Parameters(SearchParams {
+            exclude: Some(vec!["beta".into()]),
+            context_lines: Some(0),
+            ..search_params("matrix_tok")
+        }));
+        let excl_text = text(&excl_out);
+        assert!(excl_text.contains("alpha/src/lib.rs"), "{excl_text}");
+        assert!(!excl_text.contains("beta/"), "{excl_text}");
+        assert_eq!(
+            excl_out
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("complete"),
+            Some(&json!(true))
+        );
+
+        // 6. skip_comments=true
+        let skip_out = text(&server.search_code(Parameters(SearchParams {
+            skip_comments: true,
+            context_lines: Some(0),
+            ..search_params("matrix_tok")
+        })));
+        assert!(
+            !skip_out.contains("guide.md"),
+            "docs must be skipped: {skip_out}"
+        );
+        assert!(
+            !skip_out.contains("// matrix_tok"),
+            "comment lines must be skipped: {skip_out}"
+        );
+        assert!(skip_out.contains("skip_comments: skipped"), "{skip_out}");
+
+        // 7. aggregate=top|dir|file and count_only=true
+        for mode in ["top", "dir", "file"] {
+            let agg = text(&server.search_code(Parameters(SearchParams {
+                aggregate: Some(mode.into()),
+                ..search_params("matrix_tok")
+            })));
+            assert!(
+                agg.contains("Count: total") && agg.contains("(complete;"),
+                "aggregate={mode}: {agg}"
+            );
+        }
+        let cnt = text(&server.search_code(Parameters(SearchParams {
+            count_only: true,
+            ..search_params("matrix_tok")
+        })));
+        assert!(
+            cnt.contains("Count: total") && !cnt.contains("@alpha/"),
+            "{cnt}"
+        );
+
+        // 8. page=true + offset pagination
+        let p1 = server.search_code(Parameters(SearchParams {
+            page: true,
+            context_lines: Some(0),
+            budget_tokens: 65,
+            ..search_params("matrix_tok")
+        }));
+        let p1_text = text(&p1);
+        let p1_s = p1.structured_content.as_ref().unwrap();
+        let shown1 = p1_s.get("shown").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let total_all = p1_s.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+        assert!(
+            total_all >= 4 && shown1 > 0 && shown1 < total_all,
+            "{p1_text}"
+        );
+        let p2 = server.search_code(Parameters(SearchParams {
+            page: true,
+            offset: shown1,
+            context_lines: Some(0),
+            budget_tokens: 500,
+            ..search_params("matrix_tok")
+        }));
+        let p2_s = p2.structured_content.as_ref().unwrap();
+        assert_eq!(p2_s.get("offset"), Some(&json!(shown1)));
+        assert_eq!(
+            p2_s.get("shown").and_then(Value::as_u64).unwrap_or(0) as usize + shown1,
+            total_all
+        );
+
+        // 9. context_lines renders surrounding lines for both resident and cold hits
+        let ctx_out = text(&server.search_code(Parameters(SearchParams {
+            context_lines: Some(1),
+            ..search_params("matrix_tok_")
+        })));
+        assert!(
+            ctx_out.contains("let before = 1;") && ctx_out.contains("let b1 = 10;"),
+            "context_lines must show surrounding lines for resident and cold hits: {ctx_out}"
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_non_git_sibling_dir_is_excluded_and_disclosed() {
+        let (mut server, parent) = multi_server(&["alpha", "beta"]);
+        server.structured_output = true;
+        let docs = parent.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("secret.txt"), "shared secret_docs_only\n").unwrap();
+
+        let res = server.search_code(Parameters(SearchParams {
+            context_lines: Some(0),
+            ..search_params("shared")
+        }));
+        let out = text(&res);
+        assert!(
+            !out.contains("secret.txt"),
+            "non-git sibling must not be searched: {out}"
+        );
+        assert!(
+            out.contains(
+                "Note: searched git sub-repos only; non-git sibling dirs (docs) were not searched"
+            ),
+            "expected non-git sibling disclosure note: {out}"
+        );
+        assert_eq!(
+            res.structured_content
+                .as_ref()
+                .unwrap()
+                .get("non_git_sibling_dirs"),
+            Some(&json!(["docs"]))
+        );
+
+        // path_filter zero-match error also discloses non-git sibling dirs.
+        let pf_err = server.search_code(Parameters(SearchParams {
+            path_filter: Some("docs/secret.txt".into()),
+            ..search_params("secret_docs_only")
+        }));
+        assert_eq!(pf_err.is_error, Some(true));
+        let err_text = text(&pf_err);
+        assert!(
+            err_text.contains("non-git sibling dirs (docs)"),
+            "zero-match path_filter error should include non-git sibling note: {err_text}"
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_guardrails_and_partial_reporting() {
+        // Subtest A: cross_search_max_children = 2 on 4 children
+        {
+            let parent = tmp("cross_child_cap");
+            let names = ["alpha", "beta", "gamma", "delta"];
+            let children: Vec<PathBuf> = names.iter().map(|n| parent.join(n)).collect();
+            for (dir, name) in children.iter().zip(names) {
+                std::fs::create_dir_all(dir.join("src")).unwrap();
+                std::fs::create_dir_all(dir.join(".git")).unwrap();
+                std::fs::write(
+                    dir.join("src").join("lib.rs"),
+                    format!("pub fn f_{name}() {{ let _ = \"cap_needle\"; }}\n"),
+                )
+                .unwrap();
+            }
+            let mut knobs = quiet_knobs();
+            knobs.cross_search_max_children = 2;
+            let mut server =
+                AstrolabeServer::with_multi_project_knobs(parent.clone(), children, knobs, 8 << 20);
+            server.structured_output = true;
+
+            let res = server.search_code(Parameters(SearchParams {
+                context_lines: Some(0),
+                ..search_params("cap_needle")
+            }));
+            let out = text(&res);
+            assert!(out.contains("confidence: partial"), "{out}");
+            assert!(
+                !out.contains("fully listed"),
+                "incomplete result must never say fully listed: {out}"
+            );
+            assert!(!out.contains("(complete;"), "{out}");
+            assert!(
+                out.contains("Unsearched (2):") && out.contains("gamma") && out.contains("delta"),
+                "{out}"
+            );
+            let s = res.structured_content.as_ref().unwrap();
+            assert_eq!(s.get("complete"), Some(&json!(false)));
+            assert_eq!(s.get("confidence"), Some(&json!("partial")));
+            assert_eq!(s.get("stop_reason"), Some(&json!("child_cap")));
+            assert_eq!(
+                s.get("unsearched_children"),
+                Some(&json!(["delta", "gamma"]))
+            );
+
+            // count_only on incomplete search also never emits `(complete;`.
+            let cnt = text(&server.search_code(Parameters(SearchParams {
+                count_only: true,
+                ..search_params("cap_needle")
+            })));
+            assert!(cnt.contains("(incomplete;"), "{cnt}");
+            assert!(
+                !cnt.contains("(complete;") && !cnt.contains("fully listed"),
+                "{cnt}"
+            );
+
+            server.stop_watching();
+            let _ = std::fs::remove_dir_all(&parent);
+        }
+
+        // Subtest B: Fair-share file cap — huge child #1 capped so small child #2 still returns hits
+        {
+            let parent = tmp("cross_file_cap");
+            let big = parent.join("alpha_big");
+            let small = parent.join("beta_small");
+            std::fs::create_dir_all(big.join(".git")).unwrap();
+            std::fs::create_dir_all(small.join(".git")).unwrap();
+            for i in 0..20 {
+                std::fs::write(
+                    big.join(format!("f_{i:02}.rs")),
+                    format!("pub fn big_{i}() {{ let _ = \"fair_share_needle\"; }}\n"),
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                small.join("only.rs"),
+                "pub fn small_hit() { let _ = \"fair_share_needle\"; }\n",
+            )
+            .unwrap();
+
+            let mut knobs = quiet_knobs();
+            knobs.cross_search_max_files = 10;
+            let mut server = AstrolabeServer::with_multi_project_knobs(
+                parent.clone(),
+                vec![big, small],
+                knobs,
+                8 << 20,
+            );
+            server.structured_output = true;
+
+            let res = server.search_code(Parameters(SearchParams {
+                context_lines: Some(0),
+                ..search_params("fair_share_needle")
+            }));
+            let out = text(&res);
+            assert!(out.contains("confidence: partial"), "{out}");
+            assert!(
+                !out.contains("fully listed"),
+                "partial file-cap search must not say fully listed: {out}"
+            );
+            assert!(
+                out.contains("beta_small/only.rs"),
+                "small child #2 must still be scanned and return its hit: {out}"
+            );
+            let s = res.structured_content.as_ref().unwrap();
+            assert_eq!(s.get("complete"), Some(&json!(false)));
+            assert_eq!(s.get("stop_reason"), Some(&json!("file_cap")));
+            assert_eq!(s.get("truncated_children"), Some(&json!(["alpha_big"])));
+
+            server.stop_watching();
+            let _ = std::fs::remove_dir_all(&parent);
+        }
+
+        // Subtest C: Pre-cancelled and expired deadline both stop promptly with partial reporting
+        {
+            let (mut server, parent) = multi_server(&["alpha", "beta"]);
+            server.structured_output = true;
+
+            let cancelled = cancel::scope(Arc::new(AtomicBool::new(true)), || {
+                server.search_code(Parameters(SearchParams {
+                    context_lines: Some(0),
+                    ..search_params("shared")
+                }))
+            });
+            let c_out = text(&cancelled);
+            assert!(c_out.contains("confidence: partial"), "{c_out}");
+            assert!(!c_out.contains("fully listed"), "{c_out}");
+            let cs = cancelled.structured_content.as_ref().unwrap();
+            assert_eq!(cs.get("complete"), Some(&json!(false)));
+            assert_eq!(cs.get("stop_reason"), Some(&json!("cancelled")));
+
+            let dispatch = server.dispatch.as_ref().unwrap();
+            let expired = server.search_code_cross_child_with_deadline(
+                dispatch,
+                &SearchParams {
+                    context_lines: Some(0),
+                    ..search_params("shared")
+                },
+                std::time::Instant::now() - Duration::from_secs(1),
+            );
+            let e_out = text(&expired);
+            assert!(e_out.contains("confidence: partial"), "{e_out}");
+            assert!(!e_out.contains("fully listed"), "{e_out}");
+            let es = expired.structured_content.as_ref().unwrap();
+            assert_eq!(es.get("complete"), Some(&json!(false)));
+            assert_eq!(es.get("stop_reason"), Some(&json!("timeout")));
+
+            server.stop_watching();
+            let _ = std::fs::remove_dir_all(&parent);
+        }
+    }
+
+    #[test]
+    fn cross_child_cold_large_code_file_is_searchable() {
+        let parent = tmp("cross_cold_large_rs");
+        let alpha = parent.join("alpha");
+        std::fs::create_dir_all(alpha.join("src")).unwrap();
+        std::fs::create_dir_all(alpha.join(".git")).unwrap();
+
+        // Build a ~600 KiB Rust source file (between 512 KiB and 1 MiB) in an
+        // unindexed cold sub-repo and verify cross-child search finds it.
+        let mut big = String::with_capacity(620 * 1024);
+        let pad_line = "// padding line to inflate source size past 512 KiB\n";
+        while big.len() < 600 * 1024 {
+            big.push_str(pad_line);
+        }
+        big.push_str("pub fn big_cold_fn() { let _ = \"large_cold_rs_needle\"; }\n");
+        assert!(big.len() > 512 * 1024 && big.len() < 1024 * 1024);
+        std::fs::write(alpha.join("src").join("big.rs"), &big).unwrap();
+
+        let mut server = AstrolabeServer::with_multi_project_knobs(
+            parent.clone(),
+            vec![alpha],
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.structured_output = true;
+
+        let res = server.search_code(Parameters(SearchParams {
+            context_lines: Some(0),
+            ..search_params("large_cold_rs_needle")
+        }));
+        assert_ne!(res.is_error, Some(true));
+        let out = text(&res);
+        assert!(
+            out.contains("alpha/src/big.rs"),
+            "600 KiB cold .rs file must be searchable: {out}"
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_sub_repo_named_docs_and_tests_not_misclassified() {
+        let parent = tmp("cross_docs_tests_names");
+        let docs_repo = parent.join("docs");
+        let tests_repo = parent.join("tests");
+        for dir in [&docs_repo, &tests_repo] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        std::fs::write(docs_repo.join("config.yaml"), "token: subrepo_name_tok\n").unwrap();
+        std::fs::write(
+            docs_repo.join("src").join("lib.rs"),
+            "pub fn subrepo_name_tok() -> usize { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            docs_repo.join("src").join("main.rs"),
+            "pub fn main() { let _ = subrepo_name_tok(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            docs_repo.join("README.md"),
+            "Readme mentions subrepo_name_tok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tests_repo.join("src").join("main.rs"),
+            "pub fn main() { let _ = subrepo_name_tok(); }\n",
+        )
+        .unwrap();
+
+        let mut server = AstrolabeServer::with_multi_project_knobs(
+            parent.clone(),
+            vec![docs_repo, tests_repo],
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.structured_output = true;
+
+        // 1. skip_comments=true must NOT drop docs/config.yaml or docs/src/lib.rs,
+        // while still dropping docs/README.md (whose child-relative path is a doc).
+        let skip_res = server.search_code(Parameters(SearchParams {
+            skip_comments: true,
+            context_lines: Some(0),
+            ..search_params("subrepo_name_tok")
+        }));
+        assert_ne!(skip_res.is_error, Some(true));
+        let skip_out = text(&skip_res);
+        assert!(
+            skip_out.contains("docs/config.yaml"),
+            "docs/config.yaml must not be dropped on skip_comments=true: {skip_out}"
+        );
+        assert!(
+            skip_out.contains("docs/src/lib.rs"),
+            "docs/src/lib.rs must not be dropped on skip_comments=true: {skip_out}"
+        );
+        assert!(
+            !skip_out.contains("docs/README.md"),
+            "docs/README.md should still be skipped as a doc file: {skip_out}"
+        );
+
+        // 2. Grouped rendering must NOT classify docs/src/main.rs as [doc]
+        // or tests/src/main.rs under ## test.
+        let grouped_res = server.search_code(Parameters(SearchParams {
+            group: Some(true),
+            ..search_params("subrepo_name_tok")
+        }));
+        assert_ne!(grouped_res.is_error, Some(true));
+        let grouped_out = text(&grouped_res);
+        assert!(
+            grouped_out.contains("(prod 4, test 0, doc 1)"),
+            "expected docs/src/*, docs/config.yaml, tests/src/main.rs in prod and only README.md in doc: {grouped_out}"
+        );
+        assert!(
+            !grouped_out.contains("## test"),
+            "tests/src/main.rs must not be classified as a test file: {grouped_out}"
+        );
+        let docs_main_idx = grouped_out
+            .find("docs/src/main.rs")
+            .unwrap_or_else(|| panic!("missing docs/src/main.rs: {grouped_out}"));
+        let docs_section_idx = grouped_out
+            .find("## doc")
+            .unwrap_or_else(|| panic!("missing ## doc for README.md: {grouped_out}"));
+        assert!(
+            docs_main_idx < docs_section_idx,
+            "docs/src/main.rs must appear in prod section before ## doc: {grouped_out}"
+        );
+
+        // 3. Broad ranking with strip_child_prefix=true does not demote docs/src/main.rs
+        // or tests/src/main.rs, while still demoting alpha/tests/unit.rs.
+        let sample_hits = vec![
+            SearchHit {
+                path: "alpha/tests/unit.rs".into(),
+                line: 1,
+                text: "unit".into(),
+                text_only: true,
+            },
+            SearchHit {
+                path: "docs/src/main.rs".into(),
+                line: 1,
+                text: "docs_main".into(),
+                text_only: true,
+            },
+            SearchHit {
+                path: "tests/src/main.rs".into(),
+                line: 1,
+                text: "tests_main".into(),
+                text_only: true,
+            },
+        ];
+        let ranked = rank_broad_hits_with(&sample_hits, true, |_, _| false);
+        let ranked_paths: Vec<&str> = ranked.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            ranked_paths,
+            vec![
+                "docs/src/main.rs",
+                "tests/src/main.rs",
+                "alpha/tests/unit.rs"
+            ]
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_exclude_suffix_and_path_filter_interaction() {
+        let parent = tmp("cross_exclude_suffix");
+        let next_js = parent.join("next.js");
+        let alpha = parent.join("alpha");
+        for dir in [&next_js, &alpha] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        std::fs::write(
+            next_js.join("src").join("server.ts"),
+            "export const tok = 'exclude_probe_tok';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            next_js.join("src").join("ignored.js"),
+            "const tok = 'exclude_probe_tok';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            alpha.join("src").join("lib.rs"),
+            "pub fn f() { let _ = \"exclude_probe_tok\"; }\n",
+        )
+        .unwrap();
+
+        let mut server = AstrolabeServer::with_multi_project_knobs(
+            parent.clone(),
+            vec![next_js, alpha],
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.structured_output = true;
+
+        // 1. exclude=[".js"] must NOT prune sub-repo named `next.js`; it must still
+        // return hits in next.js/src/server.ts while excluding next.js/src/ignored.js.
+        let res = server.search_code(Parameters(SearchParams {
+            exclude: Some(vec![".js".into()]),
+            context_lines: Some(0),
+            ..search_params("exclude_probe_tok")
+        }));
+        assert_ne!(res.is_error, Some(true));
+        let out = text(&res);
+        assert!(
+            out.contains("next.js/src/server.ts"),
+            "exclude=[\".js\"] must not prune sub-repo named next.js: {out}"
+        );
+        assert!(
+            !out.contains("next.js/src/ignored.js"),
+            "exclude=[\".js\"] must still exclude .js files: {out}"
+        );
+
+        // 2. root="*" + path_filter="alpha/src" + exclude=["alpha"] must return a
+        // 0-hit result instead of isError.
+        let filtered = server.search_code(Parameters(SearchParams {
+            root: Some("*".into()),
+            path_filter: Some("alpha/src".into()),
+            exclude: Some(vec!["alpha".into()]),
+            context_lines: Some(0),
+            ..search_params("exclude_probe_tok")
+        }));
+        assert_ne!(
+            filtered.is_error,
+            Some(true),
+            "path_filter on an excluded child must return 0 hits, not isError: {}",
+            text(&filtered)
+        );
+        let s = filtered.structured_content.as_ref().unwrap();
+        assert_eq!(s.get("total"), Some(&json!(0)));
+        assert_eq!(s.get("complete"), Some(&json!(true)));
+        assert_eq!(s.get("children_total"), Some(&json!(2)));
+        assert_eq!(s.get("children_searched"), Some(&json!(1)));
+        assert_eq!(s.get("children_excluded"), Some(&json!(1)));
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_grouped_cold_multiline_block_comment_role() {
+        let parent = tmp("cross_cold_grouped_comment");
+        let alpha = parent.join("alpha");
+        std::fs::create_dir_all(alpha.join("src")).unwrap();
+        std::fs::create_dir_all(alpha.join(".git")).unwrap();
+        // Line 2 has no leading `//` or `*` — only full-file lexing via
+        // cold_line_cache can classify it as `[comment]`.
+        std::fs::write(
+            alpha.join("src").join("lib.rs"),
+            "/* block comment start\nmultiline_block_tok\nblock comment end */\npub fn live() { let _ = \"multiline_block_tok\"; }\n",
+        )
+        .unwrap();
+
+        let mut server = AstrolabeServer::with_multi_project_knobs(
+            parent.clone(),
+            vec![alpha],
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.structured_output = true;
+
+        let res = server.search_code(Parameters(SearchParams {
+            group: Some(true),
+            ..search_params("multiline_block_tok")
+        }));
+        assert_ne!(res.is_error, Some(true));
+        let out = text(&res);
+        assert!(
+            out.contains("L2 [comment]"),
+            "hit inside multi-line /* ... */ block comment in cold sub-repo must be tagged [comment]: {out}"
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cross_child_duplicate_basenames_and_symlink_siblings() {
+        let dup = sorted_unique_children(&[
+            PathBuf::from("/ext/b/svc"),
+            PathBuf::from("/ext/a/svc"),
+            PathBuf::from("/ws/svc#1"),
+        ]);
+        let names: Vec<&str> = dup.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["svc#2", "svc#3", "svc#1"]);
+        assert!(names.iter().all(|n| !n.contains('/')));
+
+        #[cfg(unix)]
+        {
+            let root = tmp("cross_symlink_siblings");
+            let ext_git = tmp("cross_symlink_ext_git");
+            let ext_nongit = tmp("cross_symlink_ext_nongit");
+            std::fs::create_dir_all(ext_git.join(".git")).unwrap();
+            std::os::unix::fs::symlink(&ext_git, root.join("link_git")).unwrap();
+            std::os::unix::fs::symlink(&ext_nongit, root.join("link_nongit")).unwrap();
+
+            let children = crate::root::child_git_repos(&root);
+            assert_eq!(children.len(), 1);
+            let siblings = non_git_sibling_dirs(&root, &children);
+            assert_eq!(siblings, vec!["link_nongit".to_string()]);
+
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&ext_git);
+            let _ = std::fs::remove_dir_all(&ext_nongit);
+        }
+    }
+
+    #[test]
+    fn multi_project_schema_and_prompts_have_zero_split() {
+        fn contains_ident_token(haystack: &str, needle: &str) -> bool {
+            let mut start = None;
+            for (i, ch) in haystack.char_indices() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                } else if let Some(s) = start.take() {
+                    if &haystack[s..i] == needle {
+                        return true;
+                    }
+                }
+            }
+            if let Some(s) = start {
+                if &haystack[s..] == needle {
+                    return true;
+                }
+            }
+            false
+        }
+
+        assert!(
+            !full_schema_requested(),
+            "multi_project_schema_and_prompts_have_zero_split must run in default mode"
+        );
+        let parent = tmp("multi_zero_split");
+        let children: Vec<PathBuf> = ["alpha", "beta"].iter().map(|n| parent.join(n)).collect();
+        for dir in &children {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        let server = AstrolabeServer::with_multi_project(
+            parent.clone(),
+            children.clone(),
+            crate::ClientContext::default_builtin(),
+        );
+        let codex_server = AstrolabeServer::with_multi_project(
+            parent.clone(),
+            children.clone(),
+            crate::ClientContext::builtin("codex").unwrap(),
+        );
+
+        let ident_assign = regex::Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)=").unwrap();
+
+        for (label, tools) in [
+            ("default", server.listed_tools()),
+            ("codex", codex_server.listed_tools()),
+        ] {
+            assert_eq!(tools.len(), crate::TOOL_COUNT, "{label}");
+            for tool in &tools {
+                let schema = Value::Object((*tool.input_schema).clone());
+                let sanitized = sanitize_for_openai_tools(schema.clone());
+                let prop_map = schema.get("properties").and_then(Value::as_object);
+                let props: std::collections::HashSet<&str> = prop_map
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                assert!(
+                    props.contains("root"),
+                    "{label}: tool `{}` must advertise `root` in multi-project mode",
+                    tool.name
+                );
+                let root_prop = schema.pointer("/properties/root").expect("root prop");
+                assert!(
+                    root_prop.get("enum").is_none(),
+                    "{label}: tool `{}` root schema must not use enum: {root_prop}",
+                    tool.name
+                );
+                let sanitized_root = sanitized
+                    .pointer("/properties/root")
+                    .expect("sanitized root");
+                assert!(
+                    sanitized_root.get("enum").is_none(),
+                    "{label}: sanitized root must not use enum: {sanitized_root}"
+                );
+                let root_desc = root_prop
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                assert!(
+                    root_desc.contains("alpha") && root_desc.contains("beta"),
+                    "{label}: tool `{}` root description missing children: {root_desc}",
+                    tool.name
+                );
+                if tool.name == "search_code" {
+                    assert!(
+                        root_desc.contains("\"*\""),
+                        "{label}: search_code root description must mention \"*\": {root_desc}"
+                    );
+                }
+                let index_root_desc = schema
+                    .pointer("/properties/index_root/description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                assert!(
+                    index_root_desc.contains("multi-project parent directory"),
+                    "{label}: tool `{}` index_root description missing multi-project warning: {index_root_desc}",
+                    tool.name
+                );
+
+                let desc = tool.description.as_deref().unwrap_or("");
+                assert!(
+                    desc.contains("Multi-project:"),
+                    "{label}: tool `{}` description missing multi-project suffix: {desc}",
+                    tool.name
+                );
+
+                for hidden in UNADVERTISED_PARAMS {
+                    assert!(
+                        !props.contains(hidden),
+                        "{label}: tool `{}` unexpectedly advertises hidden param `{hidden}`",
+                        tool.name
+                    );
+                    assert!(
+                        !contains_ident_token(desc, hidden),
+                        "{label}: tool `{}` description mentions hidden param `{hidden}`: {desc}",
+                        tool.name
+                    );
+                    if let Some(map) = prop_map {
+                        for (prop_name, prop_schema) in map {
+                            if let Some(prop_desc) =
+                                prop_schema.get("description").and_then(Value::as_str)
+                            {
+                                let mentions_hidden = prop_desc.contains(&format!("{hidden}="))
+                                    || prop_desc.contains(&format!("`{hidden}`"))
+                                    || (hidden.contains('_')
+                                        && contains_ident_token(prop_desc, hidden));
+                                assert!(
+                                    !mentions_hidden,
+                                    "{label}: tool `{}` property `{prop_name}` mentions hidden param `{hidden}`: {prop_desc}",
+                                    tool.name
+                                );
+                            }
+                        }
+                    }
+                }
+
+                for cap in ident_assign.captures_iter(desc) {
+                    let m = cap.get(0).unwrap();
+                    if desc[m.end()..].starts_with('=') {
+                        continue;
+                    }
+                    let ident = cap.get(1).unwrap().as_str();
+                    assert!(
+                        props.contains(ident),
+                        "{label}: tool `{}` description references `{ident}=`, which is missing from advertised properties {:?}",
+                        tool.name,
+                        props
+                    );
+                }
+            }
+        }
+
+        // Verify L1 instructions via get_info() and connection_instructions_for_workspace + unroutable_message
+        let info_instructions = server
+            .get_info()
+            .instructions
+            .expect("multi-project instructions");
+        assert!(
+            info_instructions.contains("multi-project workspace")
+                && info_instructions.contains("alpha")
+                && info_instructions.contains("beta"),
+            "{info_instructions}"
+        );
+        let unroutable = session::unroutable_message(&children);
+        for (label, text_block) in [
+            ("get_info().instructions", info_instructions.as_str()),
+            (
+                "L1(cursor)",
+                &crate::instructions::connection_instructions_for_workspace(
+                    "cursor", &parent, &children,
+                ),
+            ),
+            ("unroutable_message", unroutable.as_str()),
+        ] {
+            for hidden in UNADVERTISED_PARAMS {
+                assert!(
+                    !contains_ident_token(text_block, hidden),
+                    "{label} mentions hidden param `{hidden}`: {text_block}"
+                );
+            }
+        }
+
+        // Single-repo mode stays unchanged: no Multi-project suffix and no `root` advertised.
+        let single = AstrolabeServer::new(children[0].clone());
+        for tool in single.listed_tools() {
+            let desc = tool.description.as_deref().unwrap_or("");
+            assert!(
+                !desc.contains("Multi-project:"),
+                "single-repo tool `{}` must not carry multi-project suffix: {desc}",
+                tool.name
+            );
+            assert!(
+                tool.input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| !p.contains_key("root")),
+                "single-repo tool `{}` must hide `root`",
+                tool.name
+            );
+        }
+
+        server.stop_watching();
+        codex_server.stop_watching();
+        single.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

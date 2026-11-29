@@ -4967,3 +4967,279 @@ test('mergeCodebuddyHooksSettings is removed and hook_data symlinks are unlinked
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('discoverChildGitRepos and renderCursorRules handle multi-project workspaces', () => {
+  const home = tmpHome();
+  try {
+    const template = clientsMod.loadCursorL1Template();
+
+    // Multi-project parent with >=2 git children (dir + worktree file), non-git sibling, hidden dir
+    const ws = path.join(home, 'workspace');
+    fs.mkdirSync(path.join(ws, 'beta', '.git'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'alpha'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'alpha', '.git'), 'gitdir: /tmp/fake.git\n');
+    fs.mkdirSync(path.join(ws, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(ws, '.hidden', '.git'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'README.md'), '# ws\n');
+
+    assert.deepEqual(cursorMod.discoverChildGitRepos(ws, { home }), ['alpha', 'beta']);
+
+    const realWs = cursorMod.canonicalizePath(ws);
+    const rendered = cursorMod.renderCursorRules({ template, projectRoot: ws });
+    assert.match(rendered, /^---\n/);
+    assert.ok(
+      rendered.includes(
+        `Astrolabe is attached to a multi-project workspace at ${realWs} (the parent directory is not indexed as one tree; all 7 tools are read-only — batch independent calls in parallel in one turn).`,
+      ),
+      rendered,
+    );
+    assert.ok(!rendered.includes(`for index_root: ${realWs}`), rendered);
+    assert.ok(rendered.includes('Multi-project workspace (2 git sub-repos: alpha, beta):'), rendered);
+    assert.ok(rendered.includes('search_code with omitted root or root="*"'), rendered);
+    assert.ok(rendered.includes(`Non-git sibling dirs under ${realWs} are not indexed`), rendered);
+    assert.ok(
+      rendered.includes(
+        '- Single-child results report index_root as that child repo; cross-child search_code reports index_root as the workspace parent with <sub-repo>/<rel> paths. Pass index_root only for a git repo outside this workspace (never pass the multi-project parent directory).',
+      ),
+      rendered,
+    );
+    assert.ok(
+      !rendered.includes(
+        '- The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.',
+      ),
+      rendered,
+    );
+    assert.ok(rendered.includes('astrolabe-find_symbol'), rendered);
+    // Positional call form matches object call form
+    assert.equal(cursorMod.renderCursorRules(ws, { template }), rendered);
+
+    // Non-git sibling dirs are ignored; single git child keeps single-repo output unchanged
+    const oneChildWs = path.join(home, 'one-child');
+    fs.mkdirSync(path.join(oneChildWs, 'solo', '.git'), { recursive: true });
+    fs.mkdirSync(path.join(oneChildWs, 'notes'), { recursive: true });
+    assert.deepEqual(cursorMod.discoverChildGitRepos(oneChildWs, { home }), ['solo']);
+    const oneChildRules = cursorMod.renderCursorRules({ template, projectRoot: oneChildWs });
+    const realOneChild = cursorMod.canonicalizePath(oneChildWs);
+    assert.ok(
+      oneChildRules.includes(
+        `Astrolabe provides indexed, symbol-aware code navigation for index_root: ${realOneChild}`,
+      ),
+      oneChildRules,
+    );
+    assert.ok(!oneChildRules.includes('Multi-project workspace'), oneChildRules);
+
+    // Single git repo and subdir inside a git repo return [] and keep single-repo output
+    const gitRepo = path.join(home, 'single-repo');
+    fs.mkdirSync(path.join(gitRepo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(gitRepo, 'nested-a', '.git'), { recursive: true });
+    fs.mkdirSync(path.join(gitRepo, 'nested-b', '.git'), { recursive: true });
+    const nestedSub = path.join(gitRepo, 'sub');
+    fs.mkdirSync(path.join(nestedSub, 'c1', '.git'), { recursive: true });
+    fs.mkdirSync(path.join(nestedSub, 'c2', '.git'), { recursive: true });
+    assert.deepEqual(cursorMod.discoverChildGitRepos(gitRepo, { home }), []);
+    assert.deepEqual(cursorMod.discoverChildGitRepos(nestedSub, { home }), []);
+
+    const realRepo = cursorMod.canonicalizePath(gitRepo);
+    const singleRules = cursorMod.renderCursorRules({ template, projectRoot: gitRepo });
+    assert.ok(
+      singleRules.includes(
+        `Astrolabe provides indexed, symbol-aware code navigation for index_root: ${realRepo}`,
+      ),
+      singleRules,
+    );
+    assert.ok(!singleRules.includes('Multi-project workspace'), singleRules);
+
+    const realSub = cursorMod.canonicalizePath(nestedSub);
+    const subRules = cursorMod.renderCursorRules({ template, projectRoot: nestedSub });
+    assert.ok(
+      subRules.includes(
+        `Astrolabe provides indexed, symbol-aware code navigation for index_root: ${realSub}`,
+      ),
+      subRules,
+    );
+    assert.ok(!subRules.includes('Multi-project workspace'), subRules);
+
+    // >12 git children truncates with "and N more" (auto-discovered and explicit override)
+    const manyWs = path.join(home, 'many-repos');
+    for (let i = 0; i < 15; i += 1) {
+      const name = `repo-${String(i).padStart(2, '0')}`;
+      fs.mkdirSync(path.join(manyWs, name, '.git'), { recursive: true });
+    }
+    const discoveredMany = cursorMod.discoverChildGitRepos(manyWs, { home });
+    assert.equal(discoveredMany.length, 15);
+    const manyRulesAuto = cursorMod.renderCursorRules({ template, projectRoot: manyWs });
+    const manyRulesExplicit = cursorMod.renderCursorRules({
+      template,
+      projectRoot: manyWs,
+      children: discoveredMany,
+    });
+    assert.equal(manyRulesAuto, manyRulesExplicit);
+    assert.ok(
+      manyRulesAuto.includes('Multi-project workspace (15 git sub-repos: repo-00, repo-01, '),
+      manyRulesAuto,
+    );
+    assert.ok(manyRulesAuto.includes('repo-11 and 3 more):'), manyRulesAuto);
+    assert.ok(!manyRulesAuto.includes('repo-12'), manyRulesAuto);
+
+    // Dotfiles .git at $HOME does not suppress discovery under $HOME
+    fs.mkdirSync(path.join(home, '.git'), { recursive: true });
+    assert.deepEqual(cursorMod.discoverChildGitRepos(ws, { home }), ['alpha', 'beta']);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('discoverChildGitRepos and cursor rules resolve symlinked child repos to canonical basenames', { skip: process.platform === 'win32' }, () => {
+  const home = tmpHome();
+  try {
+    const repos = path.join(home, 'repos');
+    const webClient = path.join(repos, 'web-client');
+    fs.mkdirSync(path.join(webClient, '.git'), { recursive: true });
+
+    const ws = path.join(home, 'ws');
+    fs.mkdirSync(path.join(ws, 'api', '.git'), { recursive: true });
+    fs.symlinkSync(webClient, path.join(ws, 'app'));
+    fs.symlinkSync(webClient, path.join(ws, 'app-dup'));
+
+    assert.deepEqual(cursorMod.discoverChildGitRepos(ws, { home }), ['api', 'web-client']);
+
+    const cursor = clientsMod.getClient('cursor');
+    const applied = cursor
+      .plan({
+        home,
+        launch: { command: '/abs/astrolabe', args: ['.', '--context=cursor'] },
+        scope: 'project',
+        projectRoot: ws,
+        cursorBinPath: '/abs/astrolabe',
+        detected: true,
+        env: { PATH: '/nonexistent' },
+      })
+      .apply();
+    applied.write();
+
+    const rules = fs.readFileSync(path.join(ws, '.cursor', 'rules', 'astrolabe.mdc'), 'utf8');
+    assert.ok(rules.includes('Multi-project workspace (2 git sub-repos: api, web-client):'), rules);
+    assert.ok(!rules.includes('app-dup'), rules);
+    assert.ok(!rules.includes('api, app'), rules);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('discoverChildGitRepos and cursor setup forward --home and continue upward walk past $HOME', () => {
+  const base = tmpHome();
+  try {
+    const template = clientsMod.loadCursorL1Template();
+
+    // 1. Fake $HOME/.git is ignored when { home } / --home is forwarded,
+    //    even if process.env.HOME points elsewhere.
+    const fakeHome = path.join(base, 'fake-home');
+    const unrelatedEnvHome = path.join(base, 'env-home');
+    fs.mkdirSync(path.join(fakeHome, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true });
+    fs.mkdirSync(unrelatedEnvHome, { recursive: true });
+
+    const ws = path.join(fakeHome, 'ws');
+    fs.mkdirSync(path.join(ws, 'alpha', '.git'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'beta', '.git'), { recursive: true });
+
+    assert.deepEqual(cursorMod.discoverChildGitRepos(ws, { home: fakeHome }), ['alpha', 'beta']);
+    assert.deepEqual(cursorMod.discoverChildGitRepos(ws, { home: unrelatedEnvHome }), []);
+
+    const renderedObj = cursorMod.renderCursorRules({ template, projectRoot: ws, home: fakeHome });
+    const renderedPos = cursorMod.renderCursorRules(ws, { template, home: fakeHome });
+    assert.equal(renderedObj, renderedPos);
+    assert.ok(renderedObj.includes('Multi-project workspace (2 git sub-repos: alpha, beta):'), renderedObj);
+
+    const emptyPath = path.join(base, 'empty-path');
+    fs.mkdirSync(emptyPath, { recursive: true });
+    const bin = path.join(base, 'bin', 'astrolabe');
+
+    // Direct clients.js plan forwards { home } to renderCursorRules -> discoverChildGitRepos
+    const cursor = clientsMod.getClient('cursor');
+    cursor
+      .plan({
+        home: fakeHome,
+        launch: { command: bin, args: ['.', '--context=cursor'] },
+        scope: 'project',
+        projectRoot: ws,
+        cursorBinPath: bin,
+        detected: true,
+        env: { PATH: emptyPath, HOME: unrelatedEnvHome },
+      })
+      .apply()
+      .write();
+    const wsRules = fs.readFileSync(path.join(ws, '.cursor', 'rules', 'astrolabe.mdc'), 'utf8');
+    assert.ok(wsRules.includes('Multi-project workspace (2 git sub-repos: alpha, beta):'), wsRules);
+
+    // End-to-end CLI --home forwarding when $HOME itself has dotfiles .git and child repos
+    const cliHome = path.join(base, 'cli-home');
+    fs.mkdirSync(path.join(cliHome, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(cliHome, '.cursor'), { recursive: true });
+    fs.mkdirSync(path.join(cliHome, 'repo-a', '.git'), { recursive: true });
+    fs.mkdirSync(path.join(cliHome, 'repo-b', '.git'), { recursive: true });
+    assert.deepEqual(cursorMod.discoverChildGitRepos(cliHome, { home: unrelatedEnvHome }), []);
+    const res = spawnSync(
+      process.execPath,
+      [
+        BIN,
+        'setup',
+        '--yes',
+        '--clients=cursor',
+        '--scope=project',
+        '--home',
+        cliHome,
+        '--project',
+        cliHome,
+        '--command',
+        bin,
+        '--no-cursor-permissions',
+      ],
+      { encoding: 'utf8', env: { ...process.env, HOME: unrelatedEnvHome, PATH: emptyPath } },
+    );
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const cliRules = fs.readFileSync(path.join(cliHome, '.cursor', 'rules', 'astrolabe.mdc'), 'utf8');
+    assert.ok(cliRules.includes('Multi-project workspace (2 git sub-repos: repo-a, repo-b):'), cliRules);
+
+    // 2. A parent git repo ABOVE $HOME is still discovered (upward walk skips
+    //    checking .git at $HOME rather than stopping there).
+    const outerRepo = path.join(base, 'outer-repo');
+    const nestedHome = path.join(outerRepo, 'nested-home');
+    const nestedWs = path.join(nestedHome, 'ws');
+    fs.mkdirSync(path.join(outerRepo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(nestedWs, 'svc-a', '.git'), { recursive: true });
+    fs.mkdirSync(path.join(nestedWs, 'svc-b', '.git'), { recursive: true });
+
+    assert.deepEqual(cursorMod.discoverChildGitRepos(nestedWs, { home: nestedHome }), []);
+    const nestedRules = cursorMod.renderCursorRules({
+      template,
+      projectRoot: nestedWs,
+      home: nestedHome,
+    });
+    assert.ok(!nestedRules.includes('Multi-project workspace'), nestedRules);
+    assert.ok(
+      nestedRules.includes(`for index_root: ${cursorMod.canonicalizePath(nestedWs)}`),
+      nestedRules,
+    );
+
+    const applied = cursor
+      .plan({
+        home: nestedHome,
+        launch: { command: bin, args: ['.', '--context=cursor'] },
+        scope: 'project',
+        projectRoot: nestedWs,
+        cursorBinPath: bin,
+        detected: true,
+        env: { PATH: emptyPath },
+      })
+      .apply();
+    applied.write();
+    const writtenNestedRules = fs.readFileSync(
+      path.join(nestedWs, '.cursor', 'rules', 'astrolabe.mdc'),
+      'utf8',
+    );
+    assert.ok(!writtenNestedRules.includes('Multi-project workspace'), writtenNestedRules);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

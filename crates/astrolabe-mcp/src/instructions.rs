@@ -7,56 +7,124 @@
 //!   manual (strict doctrine for Claude Code, mild advisory for other clients).
 //! - L3: Detailed tool descriptions and schemas implemented by `server.rs`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const GO_LAYOUT_HINT_BUDGET: Duration = Duration::from_millis(200);
+const MAX_LISTED_CHILDREN: usize = 12;
+
+const SINGLE_REPO_INDEX_RULE: &str =
+    "- The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.";
+const MULTI_PROJECT_INDEX_RULE: &str =
+    "- Single-child results report index_root as that child repo; cross-child search_code reports index_root as the workspace parent with <sub-repo>/<rel> paths. Pass index_root only for a git repo outside this workspace (never pass the multi-project parent directory).";
 
 /// Shared Cursor L1 guidance. `astrolabe setup --scope=project` renders the
 /// same file into the project's `.cursor/rules/astrolabe.mdc`, so the MCP
 /// instructions and the Cursor rule never drift into two hand-maintained copies.
 const CURSOR_L1_TEMPLATE: &str = include_str!("../contexts/cursor-l1.md");
 
+/// Format up to `max_listed` child repository directory names joined by `", "`,
+/// appending `" and N more"` when `children.len() > max_listed`.
+pub(crate) fn format_child_list(children: &[PathBuf], max_listed: usize) -> String {
+    let mut out = children
+        .iter()
+        .take(max_listed)
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| astrolabe_core::paths::display_path(p))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if children.len() > max_listed {
+        let extra = children.len() - max_listed;
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!("and {extra} more"));
+    }
+    out
+}
+
+fn apply_multi_project_l1(base: &str, root_disp: &str, children: &[PathBuf]) -> String {
+    let child_list = format_child_list(children, MAX_LISTED_CHILDREN);
+    let header = format!(
+        "Astrolabe is attached to a multi-project workspace at {root_disp} \
+         (the parent directory is not indexed as one tree; all 7 tools are read-only — \
+         batch independent calls in parallel in one turn)."
+    );
+    let block = format!(
+        "Multi-project workspace ({} git sub-repos: {child_list}):\n\
+         - Cross-repo search: search_code with omitted root or root=\"*\" searches across all git sub-repos (resident indexed + bounded on-disk scan); results report <sub-repo>/<rel> paths usable directly in find_symbol/find_refs/goto_def/get_diag/Read.\n\
+         - Single sub-repo (indexed, symbol-aware): pass root=\"<sub-repo>\" or a path/path_filter starting with \"<sub-repo>/\" (or absolute path under it). The query string is not a routing hint. Up to 3 sub-repos stay resident at once — narrow to the relevant sub-repo instead of fanning out across every child; once 1 sub-repo is active, non-search tools default to that sole resident sub-repo.\n\
+         - Non-git sibling dirs under {root_disp} are not indexed; use built-in Grep/Read for them (or pass index_root if marked with .astrolabe/project.yml).",
+        children.len(),
+    );
+    let rest = base.split_once("\n\n").map(|(_, tail)| tail).unwrap_or("");
+    let updated_rest = rest.replace(SINGLE_REPO_INDEX_RULE, MULTI_PROJECT_INDEX_RULE);
+    if updated_rest.is_empty() {
+        format!("{header}\n\n{block}")
+    } else {
+        format!("{header}\n\n{block}\n\n{updated_rest}")
+    }
+}
+
 /// L1: the MCP `instructions` field. CRITICAL bootstrap + the factual
 /// index-root header (中文事实段原样保留).
 pub fn connection_instructions(context_name: &str, root: &Path) -> String {
+    connection_instructions_for_workspace(context_name, root, &[])
+}
+
+/// Workspace-aware L1 `instructions`. When `children` is empty, single-repo
+/// output is byte-for-byte identical to [`connection_instructions`]; when
+/// non-empty (multi-project dispatcher mode), replaces the single-root header
+/// and `index_root` rule, inserts multi-project routing guidance, and skips
+/// `go_layout_hint`.
+pub fn connection_instructions_for_workspace(
+    context_name: &str,
+    root: &Path,
+    children: &[PathBuf],
+) -> String {
+    let root_disp = astrolabe_core::paths::display_path(root);
     // Cursor's built-in tools outrank MCP instructions, so Cursor gets the
     // shared L1 file (setup --scope=project renders it into .cursor/rules).
     // Every other context keeps the original text.
-    if context_name == "cursor" {
-        let mut text = CURSOR_L1_TEMPLATE
-            .replace("{{INDEX_ROOT}}", &astrolabe_core::paths::display_path(root))
+    let mut text = if context_name == "cursor" {
+        CURSOR_L1_TEMPLATE
+            .replace("{{INDEX_ROOT}}", &root_disp)
             .trim_end()
-            .to_string();
-        if let Some(hint) = go_layout_hint(root) {
-            text.push('\n');
-            text.push_str(&hint);
-        }
-        return text;
+            .to_string()
+    } else {
+        format!(
+            "Astrolabe provides indexed, symbol-aware code navigation for index_root: {root_disp} (all 7 tools are read-only — batch independent calls in parallel in one turn).\n\n\
+             If Astrolabe tools are deferred, load all 7 in ONE ToolSearch call before Grep/Read (keeps prompt cache stable):\n\
+             select:mcp__astrolabe__resolve_contx,mcp__astrolabe__search_code,mcp__astrolabe__find_symbol,mcp__astrolabe__find_refs,mcp__astrolabe__goto_def,mcp__astrolabe__get_diag,mcp__astrolabe__get_lang\n\n\
+             Route by intent (1 Astrolabe call replaces multi-turn Grep + Read):\n\
+             - Unfamiliar area / multi-file task -> resolve_contx (import-graph ranked files & symbols)\n\
+             - Symbol definition, signature, body, or file outline (query=\"*\" + path_filter) -> find_symbol (returns bodies without full-file Read)\n\
+             - Callers, usages, interface implementors, or rename checklist (dry_run_rename) -> find_refs (scope-aware; prefer over Grep for renames/refactors)\n\
+             - Jump from a call/use site to its exact definition -> goto_def\n\
+             - Literal/regex text search or counts (aggregate=top|dir|file, optional skip_comments/exclude; no scripts) -> search_code\n\
+             - File syntax/type check ONLY when you cannot run build/tests -> get_diag (skip if build/tests pass, e.g. go test, cargo test)\n\
+             - Check indexed languages, LSP readiness, or parse errors -> get_lang\n\n\
+             Use built-in tools directly when appropriate:\n\
+             - Read / Edit / Write: right before editing a known target file (host requires Read before Edit), for config/docs (Markdown, JSON, YAML, TOML), or for unindexed languages (empty search_code/find_symbol does not cover them — check get_lang).\n\
+             - Grep / Glob: for unindexed file types or filename pattern matching.\n\n\
+             Rules:\n\
+             - When the last line says “Fully listed”, the listing is complete — answer from it; do not re-check with grep or re-query with other words.\n\
+             - The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.\n\
+             - scoped comes from the import graph; syntactic from name matching.\n\
+             - When a language server is missing, precise tools say so and suggest alternatives — do not install one yourself (see get_lang)."
+        )
+    };
+    if !children.is_empty() {
+        return apply_multi_project_l1(&text, &root_disp, children);
     }
-    format!(
-        "Astrolabe provides indexed, symbol-aware code navigation for index_root: {} (all 7 tools are read-only — batch independent calls in parallel in one turn).\n\n\
-         If Astrolabe tools are deferred, load all 7 in ONE ToolSearch call before Grep/Read (keeps prompt cache stable):\n\
-         select:mcp__astrolabe__resolve_contx,mcp__astrolabe__search_code,mcp__astrolabe__find_symbol,mcp__astrolabe__find_refs,mcp__astrolabe__goto_def,mcp__astrolabe__get_diag,mcp__astrolabe__get_lang\n\n\
-         Route by intent (1 Astrolabe call replaces multi-turn Grep + Read):\n\
-         - Unfamiliar area / multi-file task -> resolve_contx (import-graph ranked files & symbols)\n\
-         - Symbol definition, signature, body, or file outline (query=\"*\" + path_filter) -> find_symbol (returns bodies without full-file Read)\n\
-         - Callers, usages, interface implementors, or rename checklist (dry_run_rename) -> find_refs (scope-aware; prefer over Grep for renames/refactors)\n\
-         - Jump from a call/use site to its exact definition -> goto_def\n\
-         - Literal/regex text search or counts (aggregate=top|dir|file, optional skip_comments/exclude; no scripts) -> search_code\n\
-         - File syntax/type check ONLY when you cannot run build/tests -> get_diag (skip if build/tests pass, e.g. go test, cargo test)\n\
-         - Check indexed languages, LSP readiness, or parse errors -> get_lang\n\n\
-         Use built-in tools directly when appropriate:\n\
-         - Read / Edit / Write: right before editing a known target file (host requires Read before Edit), for config/docs (Markdown, JSON, YAML, TOML), or for unindexed languages (empty search_code/find_symbol does not cover them — check get_lang).\n\
-         - Grep / Glob: for unindexed file types or filename pattern matching.\n\n\
-         Rules:\n\
-         - When the last line says “Fully listed”, the listing is complete — answer from it; do not re-check with grep or re-query with other words.\n\
-         - The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.\n\
-         - scoped comes from the import graph; syntactic from name matching.\n\
-         - When a language server is missing, precise tools say so and suggest alternatives — do not install one yourself (see get_lang).{}",
-        astrolabe_core::paths::display_path(root),
-        go_layout_hint(root).map(|h| format!("\n{h}")).unwrap_or_default()
-    )
+    if let Some(hint) = go_layout_hint(root) {
+        text.push('\n');
+        text.push_str(&hint);
+    }
+    text
 }
 
 /// Go modules that do not sit at the index root. E1 (batch 8): a repo whose
@@ -956,5 +1024,160 @@ mod tests {
                 "{label} must permit Read for unindexed languages"
             );
         }
+    }
+
+    fn contains_ident_token(text: &str, token: &str) -> bool {
+        let bytes = text.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut start = 0;
+        while let Some(pos) = text[start..].find(token) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !is_ident(bytes[abs - 1]);
+            let after_idx = abs + token.len();
+            let after_ok = after_idx == bytes.len() || !is_ident(bytes[after_idx]);
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    }
+
+    #[test]
+    fn format_child_list_joins_and_truncates_beyond_max_listed() {
+        let two = vec![PathBuf::from("/ws/alpha"), PathBuf::from("/ws/beta")];
+        assert_eq!(format_child_list(&two, 12), "alpha, beta");
+
+        let fifteen: Vec<PathBuf> = (0..15)
+            .map(|i| PathBuf::from(format!("/ws/repo-{i:02}")))
+            .collect();
+        let formatted = format_child_list(&fifteen, 12);
+        assert!(formatted.starts_with("repo-00, repo-01, "), "{formatted}");
+        assert!(formatted.contains("repo-11"), "{formatted}");
+        assert!(!formatted.contains("repo-12"), "{formatted}");
+        assert!(formatted.ends_with(" and 3 more"), "{formatted}");
+    }
+
+    #[test]
+    fn single_repo_connection_instructions_delegates_unchanged() {
+        let root = Path::new("/workspace/single_repo");
+        for ctx in ["claude-code", "default", "cursor"] {
+            assert_eq!(
+                connection_instructions(ctx, root),
+                connection_instructions_for_workspace(ctx, root, &[]),
+                "empty children must be byte-for-byte identical for {ctx}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_project_l1_replaces_header_and_rules_for_default_and_cursor() {
+        let root = Path::new("/workspace/multi");
+        let children = vec![root.join("alpha"), root.join("beta")];
+        let hidden_params = [
+            "budget_tokens",
+            "depth",
+            "agent_id",
+            "context_lines",
+            "count_only",
+            "group",
+            "character",
+            "severity",
+        ];
+
+        let claude = connection_instructions_for_workspace("claude-code", root, &children);
+        let default = connection_instructions_for_workspace("default", root, &children);
+        let cursor = connection_instructions_for_workspace("cursor", root, &children);
+        assert_eq!(claude, default);
+
+        for (label, text) in [("claude-code", &claude), ("cursor", &cursor)] {
+            assert!(
+                text.starts_with(
+                    "Astrolabe is attached to a multi-project workspace at /workspace/multi \
+                     (the parent directory is not indexed as one tree; all 7 tools are read-only — \
+                     batch independent calls in parallel in one turn)."
+                ),
+                "{label}: {text}"
+            );
+            assert!(
+                !text.contains("for index_root: /workspace/multi"),
+                "{label} must not claim parent is indexed as one index_root: {text}"
+            );
+            assert!(
+                text.contains("Multi-project workspace (2 git sub-repos: alpha, beta):"),
+                "{label}: {text}"
+            );
+            assert!(
+                text.contains(r#"search_code with omitted root or root="*""#),
+                "{label}: {text}"
+            );
+            assert!(
+                text.contains(r#"pass root="<sub-repo>""#),
+                "{label}: {text}"
+            );
+            assert!(
+                text.contains("Non-git sibling dirs under /workspace/multi are not indexed"),
+                "{label}: {text}"
+            );
+            assert!(
+                !text.contains(SINGLE_REPO_INDEX_RULE),
+                "{label} must replace single-repo index_root rule: {text}"
+            );
+            assert!(
+                text.contains(MULTI_PROJECT_INDEX_RULE),
+                "{label} must include multi-project index_root rule: {text}"
+            );
+            for hidden in hidden_params {
+                assert!(
+                    !contains_ident_token(text, hidden),
+                    "{label} multi-project L1 must not contain hidden param `{hidden}`: {text}"
+                );
+            }
+        }
+
+        // Cursor and non-cursor share identical header, multi-project block, and tail.
+        assert_eq!(claude.lines().next(), cursor.lines().next());
+        let (_, claude_tail) = claude.split_once("Route by intent").unwrap();
+        let (_, cursor_tail) = cursor.split_once("Route by intent").unwrap();
+        assert_eq!(claude_tail, cursor_tail);
+        assert!(cursor.contains("astrolabe-find_symbol"));
+        assert!(!cursor.contains("ToolSearch"));
+        assert!(claude.contains("ToolSearch"));
+    }
+
+    #[test]
+    fn multi_project_l1_truncates_more_than_twelve_children_and_skips_go_layout_hint() {
+        let d = tmp_repo(
+            "multi_go",
+            &[
+                ("svc/a/go.mod", "module a\n"),
+                ("r00/.git/HEAD", "ref: refs/heads/main\n"),
+            ],
+        );
+        assert!(
+            go_layout_hint(&d).is_some(),
+            "fixture must trigger go_layout_hint in single-repo mode"
+        );
+        assert!(
+            connection_instructions("claude-code", &d).contains("module root at svc/a/"),
+            "single-repo mode should include go_layout_hint"
+        );
+
+        let children: Vec<PathBuf> = (0..15).map(|i| d.join(format!("r{i:02}"))).collect();
+        for ctx in ["claude-code", "cursor"] {
+            let l1 = connection_instructions_for_workspace(ctx, &d, &children);
+            assert!(
+                l1.contains("Multi-project workspace (15 git sub-repos: "),
+                "{ctx}: {l1}"
+            );
+            assert!(l1.contains("r00") && l1.contains("r11"), "{ctx}: {l1}");
+            assert!(!l1.contains("r12"), "{ctx}: {l1}");
+            assert!(l1.contains("and 3 more"), "{ctx}: {l1}");
+            assert!(
+                !l1.contains("module root at"),
+                "{ctx} multi-project mode must skip go_layout_hint: {l1}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

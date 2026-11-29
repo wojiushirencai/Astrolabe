@@ -625,9 +625,138 @@ function loadL1Template({ existsFn = fs.existsSync, readFileFn = fs.readFileSync
   return readFileFn(templatePath, 'utf8');
 }
 
-function renderCursorRules({ template, projectRoot }) {
+const MAX_LISTED_CHILDREN = 12;
+const SINGLE_REPO_INDEX_RULE =
+  '- The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.';
+const MULTI_PROJECT_INDEX_RULE =
+  '- Single-child results report index_root as that child repo; cross-child search_code reports index_root as the workspace parent with <sub-repo>/<rel> paths. Pass index_root only for a git repo outside this workspace (never pass the multi-project parent directory).';
+
+function pathsEqual(a, b) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * Discover direct non-hidden child git repositories under `projectRoot`,
+ * matching `crates/astrolabe-mcp/src/root.rs`:
+ * - Walks upward to filesystem root; if `projectRoot` or any ancestor
+ *   (excluding `home`, which defaults to `os.homedir()`) contains `.git`,
+ *   returns `[]`.
+ * - Otherwise returns deduplicated, lexicographically sorted basenames of the
+ *   canonicalized target paths of direct non-hidden subdirectories containing
+ *   `.git` (file or directory).
+ */
+function discoverChildGitRepos(projectRoot, { home = os.homedir() } = {}) {
+  if (!projectRoot) return [];
   const root = canonicalizePath(projectRoot);
-  const body = String(template).split(L1_PLACEHOLDER).join(root).trim();
+  const homeDir = home ? canonicalizePath(home) : null;
+
+  let current = root;
+  for (;;) {
+    const isHome = Boolean(homeDir && pathsEqual(current, homeDir));
+    if (!isHome && fs.existsSync(path.join(current, '.git'))) {
+      return [];
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  let entries;
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const seen = new Set();
+  const children = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const childPath = path.join(root, entry.name);
+    let isDir = entry.isDirectory();
+    if (!isDir && entry.isSymbolicLink()) {
+      try {
+        isDir = fs.statSync(childPath).isDirectory();
+      } catch {
+        isDir = false;
+      }
+    }
+    if (!isDir) continue;
+    if (fs.existsSync(path.join(childPath, '.git'))) {
+      let canonicalChild;
+      try {
+        canonicalChild = fs.realpathSync(childPath);
+      } catch {
+        canonicalChild = childPath;
+      }
+      const name = path.basename(canonicalChild) || entry.name;
+      if (!seen.has(name)) {
+        seen.add(name);
+        children.push(name);
+      }
+    }
+  }
+  children.sort();
+  return children;
+}
+
+function formatChildList(children, maxListed = MAX_LISTED_CHILDREN) {
+  const names = children.slice(0, maxListed).map((child) => {
+    const s = String(child);
+    return path.basename(s) || s;
+  });
+  let out = names.join(', ');
+  if (children.length > maxListed) {
+    const extra = children.length - maxListed;
+    out = out ? `${out} and ${extra} more` : `and ${extra} more`;
+  }
+  return out;
+}
+
+function applyMultiProjectCursorL1(body, root, children) {
+  const childList = formatChildList(children, MAX_LISTED_CHILDREN);
+  const header = `Astrolabe is attached to a multi-project workspace at ${root} (the parent directory is not indexed as one tree; all 7 tools are read-only — batch independent calls in parallel in one turn).`;
+  const block = [
+    `Multi-project workspace (${children.length} git sub-repos: ${childList}):`,
+    '- Cross-repo search: search_code with omitted root or root="*" searches across all git sub-repos (resident indexed + bounded on-disk scan); results report <sub-repo>/<rel> paths usable directly in find_symbol/find_refs/goto_def/get_diag/Read.',
+    '- Single sub-repo (indexed, symbol-aware): pass root="<sub-repo>" or a path/path_filter starting with "<sub-repo>/" (or absolute path under it). The query string is not a routing hint. Up to 3 sub-repos stay resident at once — narrow to the relevant sub-repo instead of fanning out across every child; once 1 sub-repo is active, non-search tools default to that sole resident sub-repo.',
+    `- Non-git sibling dirs under ${root} are not indexed; use built-in Grep/Read for them (or pass index_root if marked with .astrolabe/project.yml).`,
+  ].join('\n');
+  const normalized = body.replace(/\r\n/g, '\n');
+  const splitIdx = normalized.indexOf('\n\n');
+  const rest = splitIdx === -1 ? '' : normalized.slice(splitIdx + 2);
+  const updatedRest = rest.replace(SINGLE_REPO_INDEX_RULE, MULTI_PROJECT_INDEX_RULE);
+  return updatedRest ? `${header}\n\n${block}\n\n${updatedRest}` : `${header}\n\n${block}`;
+}
+
+function renderCursorRules(arg1, options = {}) {
+  let template;
+  let projectRoot;
+  let children;
+  let home;
+  if (arg1 && typeof arg1 === 'object') {
+    ({ template, projectRoot, children, home } = arg1);
+    if (children === undefined && options && options.children !== undefined) {
+      children = options.children;
+    }
+    if (home === undefined && options && options.home !== undefined) {
+      home = options.home;
+    }
+  } else {
+    projectRoot = arg1;
+    ({ template, children, home } = options || {});
+  }
+  const tpl = template !== undefined ? template : loadL1Template();
+  const root = canonicalizePath(projectRoot);
+  let body = String(tpl).split(L1_PLACEHOLDER).join(root).trim();
+  const resolvedChildren =
+    children !== undefined
+      ? children
+      : projectRoot
+        ? discoverChildGitRepos(root, home !== undefined ? { home } : undefined)
+        : [];
+  if (Array.isArray(resolvedChildren) && resolvedChildren.length >= 2) {
+    body = applyMultiProjectCursorL1(body, root, resolvedChildren);
+  }
   const frontmatter = [
     '---',
     'description: Astrolabe MCP code intelligence for Cursor. Prefer astrolabe-* tools over Grep/Read for code discovery, references, and navigation.',
@@ -958,6 +1087,8 @@ module.exports = {
   cursorServerEntry,
   resolveL1TemplatePath,
   loadL1Template,
+  discoverChildGitRepos,
+  formatChildList,
   renderCursorRules,
   mergeRulesFile,
   normalizeCursorServer,

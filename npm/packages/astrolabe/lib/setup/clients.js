@@ -911,6 +911,7 @@ const CLIENTS = [
             const text = cursorMod.renderCursorRules({
               template: cursorMod.loadL1Template(),
               projectRoot: root,
+              home,
             });
             const result = cursorMod.mergeRulesFile(rulesPath, text, { existsFn: exists });
             return { ...result, write: () => writeTextAtomic(rulesPath, result.text) };
