@@ -15,12 +15,28 @@ npm 已发布为 `@zlnap/astrolabe`；crates.io 尚未发布。tag 与 release �
 - **全局与项目级配置**：默认合并写入 CLI、App、IDE 共享的 `~/.gemini/config/mcp_config.json`，设置 `timeoutSeconds: 300` 并为 7 个工具开启 `tools.<name>.eager: true`（可通过 `--no-always-load` 关闭），覆盖 Antigravity 默认延迟加载；支持 `--scope=project`（配合 `--project <dir>`）写入 `<project>/.agents/mcp_config.json`（固定 `cwd`）及 `<project>/.agents/rules/astrolabe.md`（`trigger: always_on`，兼容单仓与多子仓工作区）。
 - **迁移与权限引导**：若检测到旧路径 `~/.gemini/antigravity/mcp_config.json` 含 `astrolabe` 条目会给出迁移提示；`setup` 结束后提示 `agy mcp list` 验证命令及 `mcp(astrolabe/*)` 权限放行方式。
 
+#### 修复：多仓模式下 `root` 容错与提示优化（Fixed，#143）
+- **显式 `root` 时剥离多余的 `<sub-repo>/` 前缀**：多仓模式下显式传入的 `root` 解析到某个子仓后，若相对 `path` / `path_filter` 又重复带上 `<sub-repo>/` 前缀，会自动剥离该前缀（先把 `\` 规整为 `/`，并去掉开头的 `./`）；裸 `<sub-repo>` 或 `<sub-repo>/` 归一化为不设路径过滤。前缀按子仓目录名精确匹配大小写。若子仓内确实存在同名目录 `<sub-repo>/<sub-repo>`，优先保留字面路径：字面路径存在时不改写；仅当字面路径不存在、且剥离后的路径存在时才剥离。该处理对所有经 `resolve_route` 路由的工具统一生效。
+- **工作区父目录或 `.` 作为 `root` 时视同未指定**：多仓模式下，`root` 传入 `.`、`./` 或工作区父目录路径（按规范化路径比较，绝对路径还会在 canonicalize 后比较）时，视同未指定 `root`，在 `resolve_route` 以及 `search_code` 判定是否跨子仓搜索之前清除，使路径前缀路由和跨子仓 `search_code` 正常生效。未知子仓名与工作区外路径仍会报错；单仓模式不受影响。
+- **多仓提示与工具 schema 补充简短说明**：多仓 L1 提示（`instructions.rs`）与 Cursor 规则模板（`cursor.js`）补充 "when root is set, omit the <sub-repo>/ prefix in path/path_filter"；多仓模式下 `root` 的 schema 说明标注 "child abs path (never the workspace parent)"，`path` / `path_filter` 的 schema 追加 "When root is set, omit the <sub-repo>/ prefix."。单仓 L1 与 schema 逐字节不变。
+
+#### 安全：升级 `serde_json` 至 `1.0.157`（Security，随 #142 合入）
+- **依赖安全升级**：`Cargo.lock` 中的 `serde_json` 由 `1.0.151` 升级至 `1.0.157`（同时新增依赖 `foldhash 0.2.0`），修复 `RUSTSEC-2026-0649`、`RUSTSEC-2026-0650`、`RUSTSEC-2026-0659`，`cargo-deny` 检查恢复通过。
+
 ### English
 
 #### Added: Google Antigravity (CLI & App) support in `astrolabe setup`
 - **New `antigravity` client adapter** (aliases: `agy`, `antigravity-cli`, `antigravity-app`, `antigravity-ide`): detects `agy` on PATH, `~/.gemini/config/mcp_config.json`, `~/.gemini/antigravity-cli/`, `~/.gemini/antigravity/`, and macOS `Antigravity.app` without falsely matching bare `~/.gemini/` from open-source `gemini-cli`.
 - **Global & project scopes**: merges into the shared `~/.gemini/config/mcp_config.json` (Antigravity CLI, App, and IDE) with `timeoutSeconds: 300` and `tools.<name>.eager: true` for all 7 tools (disable with `--no-always-load`); `--scope=project` writes `<project>/.agents/mcp_config.json` (pinned `cwd`) and `<project>/.agents/rules/astrolabe.md` (`trigger: always_on`, single-repo and multi-project aware).
 - **Migration & permission hints**: warns when a legacy `~/.gemini/antigravity/mcp_config.json` entry exists and prints `agy mcp list` and `mcp(astrolabe/*)` permission guidance.
+
+#### Fixed: `root` ergonomics and prompt hints in multi-project mode (#143)
+- **Strip a redundant `<sub-repo>/` prefix when `root` is explicit**: in multi-project mode, when an explicit `root` resolves to a child repo and the relative `path` / `path_filter` repeats the `<sub-repo>/` prefix, the prefix is stripped (after normalizing `\` to `/` and dropping leading `./`). A bare `<sub-repo>` or `<sub-repo>/` becomes no path filter. The prefix must match the child directory name exactly, including case. If the child repo really contains a same-named directory `<sub-repo>/<sub-repo>`, the literal path wins: it is kept when it exists, and the prefix is stripped only when the literal path does not exist and the stripped path does. This applies to every tool routed through `resolve_route`.
+- **Workspace parent or `.` passed as `root` is treated as unspecified**: in multi-project mode, passing `.`, `./`, or the workspace parent path as `root` (compared by normalized path, and additionally after canonicalize for absolute paths) is treated as no `root`. It is cleared before `resolve_route` and before `search_code` decides on a cross-child search, so path-prefix routing and cross-child `search_code` work as intended. Unknown child names and paths outside the workspace still error; single-repo mode is unaffected.
+- **Short hints in multi-project prompts and tool schemas**: the multi-project L1 instructions (`instructions.rs`) and the Cursor rules template (`cursor.js`) add "when root is set, omit the <sub-repo>/ prefix in path/path_filter". In multi-project mode the `root` schema says "child abs path (never the workspace parent)", and the `path` / `path_filter` schemas append "When root is set, omit the <sub-repo>/ prefix.". Single-repo L1 instructions and schemas are byte-for-byte unchanged.
+
+#### Security: upgrade `serde_json` to `1.0.157` (via #142)
+- **Dependency security upgrade**: `serde_json` in `Cargo.lock` is upgraded from `1.0.151` to `1.0.157` (adding the `foldhash 0.2.0` dependency), fixing `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659` so that `cargo-deny` passes again.
 
 ## [0.18.1] - 2026-11-30
 
