@@ -4996,6 +4996,10 @@ test('discoverChildGitRepos and renderCursorRules handle multi-project workspace
     assert.ok(!rendered.includes(`for index_root: ${realWs}`), rendered);
     assert.ok(rendered.includes('Multi-project workspace (2 git sub-repos: alpha, beta):'), rendered);
     assert.ok(rendered.includes('search_code with omitted root or root="*"'), rendered);
+    assert.ok(
+      rendered.includes('when root is set, omit the <sub-repo>/ prefix in path/path_filter.'),
+      rendered,
+    );
     assert.ok(rendered.includes(`Non-git sibling dirs under ${realWs} are not indexed`), rendered);
     assert.ok(
       rendered.includes(

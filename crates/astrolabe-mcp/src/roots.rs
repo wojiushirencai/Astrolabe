@@ -280,7 +280,7 @@ fn is_abs_path(s: &str) -> bool {
         || s.starts_with("//")
 }
 
-fn child_dir_name(child: &Path) -> Option<String> {
+pub(crate) fn child_dir_name(child: &Path) -> Option<String> {
     let s = child.to_string_lossy();
     let trimmed = s.trim_end_matches(['/', '\\']);
     let name = trimmed.rsplit(['/', '\\']).next()?;
