@@ -24,16 +24,15 @@ Options:
                          only; do not modify MCP configs or Cursor permissions/rules
   --with-hooks           Deprecated no-op (hooks have been removed; legacy hooks are
                          cleaned automatically during setup)
-  --no-always-load       Omit alwaysLoad: true from Claude Code ~/.claude.json entry
-  --always-load          Set alwaysLoad: true in Claude Code ~/.claude.json entry (default on)
+  --no-always-load       Omit alwaysLoad: true (Claude Code) and tools.*.eager (Antigravity)
+  --always-load          Set alwaysLoad: true (Claude Code) and tools.*.eager (Antigravity) (default on)
   --no-cursor-permissions
                          Skip merging Cursor mcpAllowlist
   --cursor-permissions   Force Cursor allowlist merge when Cursor is selected (default on)
-  --project <dir>        Project root for Cursor's best-effort approval and, with
-                         --scope=project, for .cursor/mcp.json + rules
-  --scope=global|project Cursor config scope (default: global ~/.cursor/mcp.json).
-                         project writes <project>/.cursor/mcp.json (cwd pinned),
-                         <project>/.cursor/rules/astrolabe.mdc and approves that directory
+  --project <dir>        Project root for Cursor/Antigravity --scope=project (and Cursor approval)
+  --scope=global|project Config scope for Cursor & Antigravity (default: global).
+                         Cursor project: <project>/.cursor/mcp.json + .cursor/rules/astrolabe.mdc
+                         Antigravity project: <project>/.agents/mcp_config.json + .agents/rules/astrolabe.md
   --home <dir>           Override HOME (tests)
   -h, --help             Show this help
 
@@ -41,7 +40,8 @@ Client ids:
   claude-code, cursor, codex, windsurf, cline, roo, continue, opencode,
   deepseek-harness (aliases: dsh, dev-studio-cli), codebuddy,
   grok (aliases: grokbuild, grok-build),
-  kimicode (aliases: kimi-code, kimi_code, kimi), zcode (aliases: z-code, zai)
+  kimicode (aliases: kimi-code, kimi_code, kimi), zcode (aliases: z-code, zai),
+  antigravity (aliases: agy, antigravity-cli, antigravity-app, antigravity-ide)
 `;
 
 function parseArgs(argv) {

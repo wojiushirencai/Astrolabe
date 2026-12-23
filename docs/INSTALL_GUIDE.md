@@ -63,7 +63,7 @@ npm i -g @zlnap/astrolabe          # or: npx -y @zlnap/astrolabe --version
 npx -y @zlnap/astrolabe setup
 ```
 
-**Why `setup` is required:** `npm i` only places the binary shim. Without `astrolabe setup`, no client MCP entry is written. When upgrading from an older version, re-running `astrolabe setup` (or `astrolabe setup --remove-hooks`) automatically cleans up legacy Astrolabe hooks while keeping your other third-party hooks. `setup` detects Claude Code, Cursor, Codex, Windsurf, Cline, Roo, Continue, OpenCode, DeepSeek Harness, Codebuddy, Grok Build, Kimi Code, and ZCode and **merges** MCP config (it never wipes other servers).
+**Why `setup` is required:** `npm i` only places the binary shim. Without `astrolabe setup`, no client MCP entry is written. When upgrading from an older version, re-running `astrolabe setup` (or `astrolabe setup --remove-hooks`) automatically cleans up legacy Astrolabe hooks while keeping your other third-party hooks. `setup` detects Claude Code, Cursor, Codex, Google Antigravity (CLI & App), Windsurf, Cline, Roo, Continue, OpenCode, DeepSeek Harness, Codebuddy, Grok Build, Kimi Code, and ZCode and **merges** MCP config (it never wipes other servers).
 
 ### Option 5 — build from source (Rust 1.90+)
 
@@ -88,10 +88,11 @@ npx -y @zlnap/astrolabe setup --yes
 
 **Install without `setup` leaves you with a binary that clients do not call.** Anti-drift PreToolUse hooks have been removed in favor of built-in prompt routing; re-running `setup` (or `astrolabe setup --remove-hooks`) strips legacy Astrolabe hooks from older installs without touching third-party hooks (see [HOOKS.md](HOOKS.md)).
 
-The command detects Claude Code, Cursor, Codex, Windsurf, Cline, Roo Code, Continue, **OpenCode**, **DeepSeek Harness (DSH)**, **Codebuddy**, **Grok Build**, **Kimi Code**, and **ZCode** on this machine, lets you multi-select which ones to configure, and **merges** Astrolabe into each client's config (it never wipes other servers). Defaults to `npx -y @zlnap/astrolabe` with the right `--context=` flag when the client has one (Codebuddy / Grok / Kimi / ZCode use the mild `default` context and omit `--context`). Useful flags: `--yes` (all detected), `--clients=cursor,claude-code,opencode,dsh,codebuddy,grok,kimicode,zcode`, `--dry-run`, `--native` (use `astrolabe` on PATH), `--list`, `--check-config` (read-only Cursor effective config/approval report; not available in 0.17.10 or earlier), `--remove-hooks` (strip legacy Astrolabe hooks only, preserving third-party hooks), `--no-cursor-permissions`, `--scope=global|project` (Cursor; default global), `--project <dir>` (Cursor project root; default: cwd's git root).
+The command detects Claude Code, Cursor, Codex, **Google Antigravity (CLI & App)**, Windsurf, Cline, Roo Code, Continue, **OpenCode**, **DeepSeek Harness (DSH)**, **Codebuddy**, **Grok Build**, **Kimi Code**, and **ZCode** on this machine, lets you multi-select which ones to configure, and **merges** Astrolabe into each client's config (it never wipes other servers). Defaults to `npx -y @zlnap/astrolabe` with the right `--context=` flag when the client has one (Antigravity / Codebuddy / Grok / Kimi / ZCode use the mild `default` context and omit `--context`). Useful flags: `--yes` (all detected), `--clients=cursor,claude-code,antigravity,opencode,dsh,codebuddy,grok,kimicode,zcode`, `--dry-run`, `--native` (use `astrolabe` on PATH), `--list`, `--check-config` (read-only Cursor effective config/approval report; not available in 0.17.10 or earlier), `--remove-hooks` (strip legacy Astrolabe hooks only, preserving third-party hooks), `--no-always-load`, `--no-cursor-permissions`, `--scope=global|project` (Cursor & Antigravity; default global), `--project <dir>` (project root for `--scope=project`; default: cwd's git root).
 
 **MCP tool short names** (what `tools/list` shows): `resolve_contx`, `search_code`, `find_symbol`, `find_refs`, `goto_def`, `get_diag`, `get_lang`. Legacy long names remain aliases on `tools/call`.
 
+- **Google Antigravity (CLI & App):** merges into `~/.gemini/config/mcp_config.json` (shared across Antigravity CLI, App, and IDE) with `timeoutSeconds: 300` and `tools.*.eager: true` (disable with `--no-always-load`). With `--scope=project`, writes `<project>/.agents/mcp_config.json` (pinned `cwd`) and `<project>/.agents/rules/astrolabe.md` (`trigger: always_on`; trust the workspace so repo MCP config loads). To allow tools without prompts, add `mcp(astrolabe/*)` in `/permissions` (CLI) or Settings > Permissions (App).
 - **Cursor (default `--scope=global`):** writes `~/.cursor/mcp.json` with the absolute native binary, `type: stdio`, and `env` containing `PATH`, `ASTROLABE_LSP_TIMEOUT=300`, plus `ASTROLABE_LSP_PYTHON` when `pyright-langserver` is found. Also runs `cursor-agent mcp enable astrolabe` in the current project directory as a best-effort step and removes a stale `astrolabe` entry from `mcp-disabled.json`. Cursor has no file-based global rules directory, so L1 guidance comes from the MCP instructions. Existing other `mcpServers` entries are preserved; re-running is idempotent.
 - **Cursor project scope (`--scope=project`):** writes the three-piece setup for the git root / `--project`: `<project>/.cursor/mcp.json` (absolute binary, `cwd` = project root, same `env`), `<project>/.cursor/rules/astrolabe.mdc` (`alwaysApply: true`, generated from the same L1 source as the MCP instructions), and approves that directory with `cursor-agent mcp enable astrolabe`.
 - **OpenCode:** merges into `~/.config/opencode/opencode.jsonc` (or `.json` / older `config.json`, or `~/.opencode/…` if that is what exists). Auto-detects V1 (`mcp.<name>` + `enabled`), V2 (`mcp.servers`), or Claude-like `mcpServers`. JSONC comments are preserved when the parent object already exists.
@@ -179,12 +180,13 @@ args = [".", "--context=codex"]
 { "mcpServers": { "astrolabe": { "command": "astrolabe", "args": ["."] } } }
 ```
 
-### Codebuddy / Grok Build / Kimi Code / ZCode / OpenCode
+### Antigravity / Codebuddy / Grok Build / Kimi Code / ZCode / OpenCode
 
 One-shot setup above covers these. Manual path summary:
 
 | Client | MCP config |
 |---|---|
+| Google Antigravity (CLI & App) | `~/.gemini/config/mcp_config.json` (global) or `<project>/.agents/mcp_config.json` (project) |
 | Codebuddy | `~/.codebuddy/.mcp.json` (`mcpServers`) |
 | Grok Build | `~/.grok/config.toml` → `[mcp_servers.astrolabe]` |
 | Kimi Code | `~/.kimi-code/mcp.json` (`mcpServers`) |

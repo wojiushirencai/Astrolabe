@@ -111,6 +111,7 @@ test('mergeCodexToml appends and replaces astrolabe table only', () => {
 test('CLIENTS catalog covers documented agents', () => {
   const ids = CLIENTS.map((c) => c.id).sort();
   assert.deepEqual(ids, [
+    'antigravity',
     'claude-code',
     'cline',
     'codebuddy',
@@ -129,6 +130,7 @@ test('CLIENTS catalog covers documented agents', () => {
   assert.equal(clientsMod.canonicalClientId('kimi'), 'kimicode');
   assert.equal(clientsMod.canonicalClientId('zai'), 'zcode');
   assert.equal(clientsMod.canonicalClientId('grokbuild'), 'grok');
+  assert.equal(clientsMod.canonicalClientId('agy'), 'antigravity');
 });
 
 test('setup --list and --dry-run via bin shim', () => {
@@ -5239,6 +5241,192 @@ test('discoverChildGitRepos and cursor setup forward --home and continue upward 
       'utf8',
     );
     assert.ok(!writtenNestedRules.includes('Multi-project workspace'), writtenNestedRules);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('antigravity: detection, aliases, global eager config, legacy warning, and --no-always-load', async () => {
+  const base = tmpHome();
+  const runCli = (args, env = {}) =>
+    spawnSync(process.execPath, [BIN, 'setup', ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, ...env },
+    });
+  try {
+    // 1. Canonical id and aliases
+    const agyClient = clientsMod.getClient('antigravity');
+    assert.ok(agyClient);
+    assert.equal(clientsMod.canonicalClientId('agy'), 'antigravity');
+    assert.equal(clientsMod.canonicalClientId('antigravity-cli'), 'antigravity');
+    assert.equal(clientsMod.canonicalClientId('antigravity-app'), 'antigravity');
+    assert.equal(clientsMod.canonicalClientId('antigravity-ide'), 'antigravity');
+    assert.equal(agyClient.context, null);
+
+    // 2. Bare ~/.gemini/ (e.g. open-source gemini-cli settings.json) must NOT trigger Antigravity
+    const geminiCliOnlyHome = path.join(base, 'gemini-cli-only');
+    fs.mkdirSync(path.join(geminiCliOnlyHome, '.gemini'), { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiCliOnlyHome, '.gemini', 'settings.json'),
+      JSON.stringify({ mcpServers: {} }),
+    );
+    const notDetected = clientsMod.detectAntigravity(geminiCliOnlyHome, { PATH: '' }, {
+      whichFn: () => null,
+      existsFn: fs.existsSync,
+      platform: 'linux',
+    });
+    assert.equal(notDetected.detected, false);
+
+    // 3. Detection via ~/.gemini/antigravity-cli/ and agy on PATH
+    const home = path.join(base, 'home');
+    fs.mkdirSync(path.join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+    const detected = clientsMod.detectAntigravity(home, { PATH: '/fake/bin' }, {
+      whichFn: (cmd) => (cmd === 'agy' ? '/fake/bin/agy' : null),
+      existsFn: fs.existsSync,
+      platform: 'linux',
+    });
+    assert.equal(detected.detected, true);
+    assert.ok(detected.evidence.includes('agy on PATH'));
+    assert.ok(detected.evidence.includes('~/.gemini/antigravity-cli/'));
+
+    // 4. Seed existing mcp_config.json with another server + legacy ~/.gemini/antigravity/mcp_config.json
+    const globalMcpPath = path.join(home, '.gemini', 'config', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(globalMcpPath), { recursive: true });
+    fs.writeFileSync(
+      globalMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          other: { command: 'other-bin', args: [] },
+        },
+      }),
+    );
+    const legacyMcpPath = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(legacyMcpPath), { recursive: true });
+    fs.writeFileSync(
+      legacyMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          astrolabe: { command: 'old-astrolabe', args: ['.'] },
+        },
+      }),
+    );
+
+    // 5. Dry-run does not modify file
+    const dryOut = runCli(['--clients=agy', '--yes', '--dry-run', '--home', home]);
+    assert.equal(dryOut.status, 0, dryOut.stderr);
+    assert.ok(dryOut.stdout.includes('legacy Antigravity entry found'), dryOut.stdout);
+    const afterDry = JSON.parse(fs.readFileSync(globalMcpPath, 'utf8'));
+    assert.equal(afterDry.mcpServers.astrolabe, undefined);
+
+    // 6. Real global write: preserves other servers, sets timeoutSeconds=300 and tools.*.eager=true, omits type
+    const res = runCli(['--clients=antigravity', '--yes', '--native', '--home', home]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.stdout.includes('agy mcp list'), res.stdout);
+    assert.ok(res.stdout.includes('mcp(astrolabe/*)'), res.stdout);
+    const written = JSON.parse(fs.readFileSync(globalMcpPath, 'utf8'));
+    assert.deepEqual(written.mcpServers.other, { command: 'other-bin', args: [] });
+    const entry = written.mcpServers.astrolabe;
+    assert.equal(entry.command, 'astrolabe');
+    assert.deepEqual(entry.args, ['.']);
+    assert.equal(entry.type, undefined);
+    assert.equal(entry.timeoutSeconds, 300);
+    assert.equal(entry.cwd, undefined);
+    for (const toolName of CATALOG_TOOL_NAMES) {
+      assert.deepEqual(entry.tools[toolName], { eager: true });
+    }
+
+    // 7. --no-always-load omits tools.*.eager
+    const noEagerRes = runCli([
+      '--clients=antigravity',
+      '--yes',
+      '--native',
+      '--no-always-load',
+      '--home',
+      home,
+    ]);
+    assert.equal(noEagerRes.status, 0, noEagerRes.stderr);
+    const noEagerDoc = JSON.parse(fs.readFileSync(globalMcpPath, 'utf8'));
+    assert.equal(noEagerDoc.mcpServers.astrolabe.tools, undefined);
+
+    // 8. --remove-hooks skips cleanly (MCP-only client) and --hooks-config errors
+    const removeHooksRes = runCli([
+      '--clients=antigravity',
+      '--yes',
+      '--remove-hooks',
+      '--home',
+      home,
+    ]);
+    assert.equal(removeHooksRes.status, 0, removeHooksRes.stderr);
+    assert.ok(removeHooksRes.stdout.includes('MCP-only client'), removeHooksRes.stdout);
+
+    await assert.rejects(
+      () =>
+        runMod.run([
+          '--clients=antigravity',
+          '--yes',
+          '--hooks-config',
+          path.join(home, 'extra.json'),
+          '--home',
+          home,
+        ]),
+      /--hooks-config\/--settings is not supported for MCP-only client "antigravity"/,
+    );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('antigravity: --scope=project writes .agents/mcp_config.json (cwd pinned) and .agents/rules/astrolabe.md', () => {
+  const base = tmpHome();
+  try {
+    const home = path.join(base, 'home');
+    const repo = path.join(base, 'my-repo');
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+
+    const res = spawnSync(
+      process.execPath,
+      [
+        BIN,
+        'setup',
+        '--clients=antigravity',
+        '--yes',
+        '--native',
+        '--scope=project',
+        '--project',
+        repo,
+        '--home',
+        home,
+      ],
+      { encoding: 'utf8', env: process.env },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.stdout.includes('trust the workspace'), res.stdout);
+
+    const canonicalRepo = cursorMod.canonicalizePath(repo);
+    const projectMcpPath = path.join(canonicalRepo, '.agents', 'mcp_config.json');
+    const projectRulesPath = path.join(canonicalRepo, '.agents', 'rules', 'astrolabe.md');
+    assert.ok(fs.existsSync(projectMcpPath), 'project .agents/mcp_config.json should exist');
+    assert.ok(fs.existsSync(projectRulesPath), 'project .agents/rules/astrolabe.md should exist');
+
+    const mcpDoc = JSON.parse(fs.readFileSync(projectMcpPath, 'utf8'));
+    assert.equal(mcpDoc.mcpServers.astrolabe.command, 'astrolabe');
+    assert.equal(mcpDoc.mcpServers.astrolabe.cwd, canonicalRepo);
+    assert.equal(mcpDoc.mcpServers.astrolabe.timeoutSeconds, 300);
+    assert.deepEqual(mcpDoc.mcpServers.astrolabe.tools.search_code, { eager: true });
+
+    const rules = fs.readFileSync(projectRulesPath, 'utf8');
+    assert.ok(rules.startsWith('---\ntrigger: always_on\n'), rules);
+    assert.ok(rules.includes(`for index_root: ${canonicalRepo}`), rules);
+    assert.ok(rules.includes('Antigravity exposes these MCP tools'), rules);
+    assert.ok(!rules.includes('Cursor exposes these MCP tools'), rules);
+
+    // Multi-project workspace rules rendering
+    const multiWs = path.join(base, 'multi-ws');
+    fs.mkdirSync(path.join(multiWs, 'alpha', '.git'), { recursive: true });
+    fs.mkdirSync(path.join(multiWs, 'beta', '.git'), { recursive: true });
+    const multiRules = clientsMod.renderAntigravityRules(multiWs, { home });
+    assert.ok(multiRules.includes('Multi-project workspace (2 git sub-repos: alpha, beta):'), multiRules);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
