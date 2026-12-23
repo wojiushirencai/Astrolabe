@@ -18,7 +18,7 @@ const {
 const { parseArgs, USAGE } = require('./args');
 const { isTTY, confirm, selectClients } = require('./prompt');
 
-const PURE_MCP_CLIENTS = new Set(['codex', 'cline', 'roo', 'windsurf', 'continue']);
+const PURE_MCP_CLIENTS = new Set(['codex', 'cline', 'roo', 'windsurf', 'continue', 'antigravity']);
 
 function resolveHome(homeFlag) {
   if (homeFlag) return path.resolve(homeFlag);
@@ -681,6 +681,21 @@ async function runAsync(argv = process.argv.slice(2)) {
       process.stdout.write(
         '  3. ZCode: MCP under mcp.servers in ~/.zcode/cli/config.json.\n',
       );
+    }
+    if (selectedIds.includes('antigravity')) {
+      if (opts.scope === 'project' && projectRoot) {
+        process.stdout.write(
+          `  3. Antigravity: project config ${path.join(projectRoot, '.agents', 'mcp_config.json')} + ` +
+            `${path.join(projectRoot, '.agents', 'rules', 'astrolabe.md')} (trust the workspace so repo MCP config loads). ` +
+            'Allow tools without prompts via `mcp(astrolabe/*)` in `/permissions` (CLI) or Settings > Permissions (App).\n',
+        );
+      } else {
+        process.stdout.write(
+          '  3. Antigravity (CLI & App): shared config in ~/.gemini/config/mcp_config.json; ' +
+            'verify with `agy mcp list` (CLI) or Plugins > Installed > MCP Servers (App, Software Engineering layout). ' +
+            'Allow tools without prompts via `mcp(astrolabe/*)` in `/permissions` (CLI) or Settings > Permissions (App).\n',
+        );
+      }
     }
   }
   return 0;

@@ -6,6 +6,22 @@ npm 已发布为 `@zlnap/astrolabe`；crates.io 尚未发布。tag 与 release �
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-23
+
+### 中文
+
+#### 新增：Google Antigravity（CLI & App）适配与 `setup` 支持（Added）
+- **新增 `antigravity` 客户端适配**（别名：`agy`、`antigravity-cli`、`antigravity-app`、`antigravity-ide`）：`astrolabe setup` 自动探测本机 Antigravity CLI（`agy`）、`~/.gemini/config/mcp_config.json`、`~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 与 macOS `Antigravity.app`（避免仅凭裸 `~/.gemini/` 误判旧版开源 `gemini-cli`）。
+- **全局与项目级配置**：默认合并写入 CLI、App、IDE 共享的 `~/.gemini/config/mcp_config.json`，设置 `timeoutSeconds: 300` 并为 7 个工具开启 `tools.<name>.eager: true`（可通过 `--no-always-load` 关闭），覆盖 Antigravity 默认延迟加载；支持 `--scope=project`（配合 `--project <dir>`）写入 `<project>/.agents/mcp_config.json`（固定 `cwd`）及 `<project>/.agents/rules/astrolabe.md`（`trigger: always_on`，兼容单仓与多子仓工作区）。
+- **迁移与权限引导**：若检测到旧路径 `~/.gemini/antigravity/mcp_config.json` 含 `astrolabe` 条目会给出迁移提示；`setup` 结束后提示 `agy mcp list` 验证命令及 `mcp(astrolabe/*)` 权限放行方式。
+
+### English
+
+#### Added: Google Antigravity (CLI & App) support in `astrolabe setup`
+- **New `antigravity` client adapter** (aliases: `agy`, `antigravity-cli`, `antigravity-app`, `antigravity-ide`): detects `agy` on PATH, `~/.gemini/config/mcp_config.json`, `~/.gemini/antigravity-cli/`, `~/.gemini/antigravity/`, and macOS `Antigravity.app` without falsely matching bare `~/.gemini/` from open-source `gemini-cli`.
+- **Global & project scopes**: merges into the shared `~/.gemini/config/mcp_config.json` (Antigravity CLI, App, and IDE) with `timeoutSeconds: 300` and `tools.<name>.eager: true` for all 7 tools (disable with `--no-always-load`); `--scope=project` writes `<project>/.agents/mcp_config.json` (pinned `cwd`) and `<project>/.agents/rules/astrolabe.md` (`trigger: always_on`, single-repo and multi-project aware).
+- **Migration & permission hints**: warns when a legacy `~/.gemini/antigravity/mcp_config.json` entry exists and prints `agy mcp list` and `mcp(astrolabe/*)` permission guidance.
+
 ## [0.18.1] - 2026-11-30
 
 ### 中文

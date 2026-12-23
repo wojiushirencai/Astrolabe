@@ -67,7 +67,7 @@ npm i -g @zlnap/astrolabe          # 或：npx -y @zlnap/astrolabe --version
 npx -y @zlnap/astrolabe setup
 ```
 
-**为什么一定要 `setup`：** `npm i` 只放下二进制 shim。不跑 `astrolabe setup`，就不会写入任何客户端的 MCP 配置。从旧版升级时，重新运行 `astrolabe setup`（或 `astrolabe setup --remove-hooks`）会自动清理遗留的 Astrolabe hooks，并保留你的其它第三方 hooks。`setup` 会探测 Claude Code、Cursor、Codex、Windsurf、Cline、Roo、Continue、OpenCode、DeepSeek Harness、Codebuddy、Grok Build、Kimi Code、ZCode，并把 Astrolabe **合并**进各自配置（不会清空其它 server）。
+**为什么一定要 `setup`：** `npm i` 只放下二进制 shim。不跑 `astrolabe setup`，就不会写入任何客户端的 MCP 配置。从旧版升级时，重新运行 `astrolabe setup`（或 `astrolabe setup --remove-hooks`）会自动清理遗留的 Astrolabe hooks，并保留你的其它第三方 hooks。`setup` 会探测 Claude Code、Cursor、Codex、Google Antigravity（CLI & App）、Windsurf、Cline、Roo、Continue、OpenCode、DeepSeek Harness、Codebuddy、Grok Build、Kimi Code、ZCode，并把 Astrolabe **合并**进各自配置（不会清空其它 server）。
 
 ### 方式 5：从源码编译（Rust 1.90+）
 
@@ -94,10 +94,11 @@ npx -y @zlnap/astrolabe setup --yes
 
 **只安装不跑 `setup`，等于客户端根本不会调用 Astrolabe。** 防漂移 Hook 已移除，现通过内置意图路由提示词引导调用；旧版升级后运行 `setup`（或 `astrolabe setup --remove-hooks`）会自动清理遗留的 Astrolabe hooks，且不触碰第三方 hooks（详见 [HOOKS.md](HOOKS.md)）。
 
-会探测本机的 Claude Code、Cursor、Codex、Windsurf、Cline、Roo Code、Continue、**OpenCode**、**DeepSeek Harness（DSH）**、**Codebuddy**、**Grok Build**、**Kimi Code**、**ZCode**，交互多选要写入的客户端，并把 Astrolabe **合并**进各自配置（不会清空其它 server）。默认启动命令为 `npx -y @zlnap/astrolabe`，有 `--context=` 的客户端会带上（上述四者走 `default` 温和级，不写 `--context`）。常用参数：`--yes`、`--clients=cursor,claude-code,opencode,dsh,codebuddy,grok,kimicode,zcode`、`--dry-run`、`--native`、`--list`、`--check-config`（只读检查 Cursor 实际生效的配置和审批，0.17.10 及更早版本没有这个参数）、`--remove-hooks`（仅清理遗留的 Astrolabe hooks，保留其它第三方 hooks）、`--no-cursor-permissions`、`--scope=global|project`（Cursor，默认 global）、`--project <dir>`（Cursor 项目根，默认取 cwd 的 git 根）。
+会探测本机的 Claude Code、Cursor、Codex、**Google Antigravity（CLI & App）**、Windsurf、Cline、Roo Code、Continue、**OpenCode**、**DeepSeek Harness（DSH）**、**Codebuddy**、**Grok Build**、**Kimi Code**、**ZCode**，交互多选要写入的客户端，并把 Astrolabe **合并**进各自配置（不会清空其它 server）。默认启动命令为 `npx -y @zlnap/astrolabe`，有 `--context=` 的客户端会带上（Antigravity / Codebuddy / Grok / Kimi / ZCode 走 `default` 温和级，不写 `--context`）。常用参数：`--yes`、`--clients=cursor,claude-code,antigravity,opencode,dsh,codebuddy,grok,kimicode,zcode`、`--dry-run`、`--native`、`--list`、`--check-config`（只读检查 Cursor 实际生效的配置和审批，0.17.10 及更早版本没有这个参数）、`--remove-hooks`（仅清理遗留的 Astrolabe hooks，保留其它第三方 hooks）、`--no-always-load`、`--no-cursor-permissions`、`--scope=global|project`（Cursor 与 Antigravity，默认 global）、`--project <dir>`（`--scope=project` 的项目根，默认取 cwd 的 git 根）。
 
 **MCP 工具短名**（`tools/list` 声明）：`resolve_contx`、`search_code`、`find_symbol`、`find_refs`、`goto_def`、`get_diag`、`get_lang`。旧长名在 `tools/call` 上仍是别名。
 
+- **Google Antigravity（CLI & App）：** 合并进共享配置 `~/.gemini/config/mcp_config.json`（CLI、App、IDE 通用），默认写入 `timeoutSeconds: 300` 与 `tools.*.eager: true`（可用 `--no-always-load` 关闭）；传 `--scope=project` 时写入 `<project>/.agents/mcp_config.json`（固定 `cwd`）和 `<project>/.agents/rules/astrolabe.md`（`trigger: always_on`，需信任工作区才会加载仓库级 MCP 配置）。免审批放行可在 CLI `/permissions` 或 App `Settings > Permissions` 添加 `mcp(astrolabe/*)`。
 - **Cursor（默认 `--scope=global`）：** 写 `~/.cursor/mcp.json`，command 用原生二进制绝对路径，`type: stdio`，`env` 带 `PATH`、`ASTROLABE_LSP_TIMEOUT=300`，探测到 `pyright-langserver` 时写 `ASTROLABE_LSP_PYTHON`。同时在当前项目目录尽力执行一次 `cursor-agent mcp enable astrolabe`，并把 `astrolabe` 从 `mcp-disabled.json` 移除。Cursor 没有基于文件的全局 rules 目录，L1 引导来自 MCP instructions。保留其它 `mcpServers`，可重复执行。
 - **Cursor 项目级（`--scope=project`）：** 对 git 根 / `--project` 写三件套：`<project>/.cursor/mcp.json`（绝对路径、`cwd` 固定项目根、同样的 `env`）、`<project>/.cursor/rules/astrolabe.mdc`（`alwaysApply: true`，正文与 MCP L1 instructions 同源），并对该目录执行 `cursor-agent mcp enable astrolabe` 完成审批。
 - **OpenCode：** 合并进 `~/.config/opencode/opencode.jsonc`（或已有的 `.json` / 旧版 `config.json`，或 `~/.opencode/…`）。自动识别 V1（`mcp.<name>` + `enabled`）、V2（`mcp.servers`）或类 Claude 的 `mcpServers`；在父对象已存在时尽量保留 JSONC 注释。
@@ -289,12 +290,13 @@ command = "astrolabe"
 args = [".", "--context=codex"]
 ```
 
-### 4. Codebuddy / Grok / Kimi Code / ZCode 等 CLI 配置
+### 4. Antigravity / Codebuddy / Grok / Kimi Code / ZCode 等客户端配置
 
 一键配置见上文 `astrolabe setup`。手动路径摘要：
 
 | 客户端 | MCP 配置 |
 |---|---|
+| Google Antigravity（CLI & App） | `~/.gemini/config/mcp_config.json`（全局）或 `<project>/.agents/mcp_config.json`（项目级） |
 | Codebuddy | `~/.codebuddy/.mcp.json`（`mcpServers`） |
 | Grok Build | `~/.grok/config.toml` → `[mcp_servers.astrolabe]` |
 | Kimi Code | `~/.kimi-code/mcp.json`（`mcpServers`） |

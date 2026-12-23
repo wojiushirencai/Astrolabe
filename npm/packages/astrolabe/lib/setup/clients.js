@@ -11,6 +11,7 @@ const grokMod = require('./grok');
 const kimicodeMod = require('./kimicode');
 const zcodeMod = require('./zcode');
 const cursorMod = require('./cursor');
+const antigravityMod = require('./antigravity');
 const { expandHome, readEnvDir } = cursorMod;
 const PACKAGE_NAME = '@zlnap/astrolabe';
 const SERVER_NAME = 'astrolabe';
@@ -1830,6 +1831,125 @@ const CLIENTS = [
       };
     },
   },
+  {
+    id: 'antigravity',
+    label: 'Google Antigravity (CLI & App)',
+    aliases: ['agy', 'antigravity-cli', 'antigravity-app', 'antigravity-ide'],
+    context: null,
+    detect(home, env = process.env) {
+      return antigravityMod.detectAntigravity(home, env, {
+        whichFn: which,
+        existsFn: exists,
+      });
+    },
+    plan({
+      home,
+      launch,
+      alwaysLoad = true,
+      projectRoot = null,
+      scope = 'global',
+      removeHooks = false,
+      env = process.env,
+      configDir = null,
+      mcpConfigPath = null,
+      hooksConfigPaths = null,
+    }) {
+      assertNoHooksConfigOverride('antigravity', hooksConfigPaths);
+      const projectScope = scope === 'project';
+      const explicitMcp = expandHome(mcpConfigPath, home);
+      const resolvedProjectRoot = projectScope
+        ? cursorMod.canonicalizePath(projectRoot || cursorMod.resolveProjectRoot(process.cwd()))
+        : null;
+      const filePath =
+        explicitMcp ||
+        (projectScope
+          ? antigravityMod.resolveAntigravityProjectMcpPath(resolvedProjectRoot)
+          : antigravityMod.resolveAntigravityMcpPath(home, env, configDir));
+
+      if (removeHooks) {
+        return {
+          kind: 'json-mcp',
+          filePath,
+          summary: 'MCP-only client (no legacy hooks)',
+          apply() {
+            return { skipped: true, reason: 'MCP-only client (no legacy hooks)' };
+          },
+        };
+      }
+
+      const entry = antigravityMod.antigravityServerEntry(launch, {
+        alwaysLoad,
+        cwd: projectScope ? resolvedProjectRoot : null,
+        toolNames: CATALOG_TOOL_NAMES,
+      });
+      const warnings = [];
+      const legacyPath = antigravityMod.hasLegacyAntigravityEntry(home, { existsFn: exists });
+      if (legacyPath && !sameComparablePath(legacyPath, filePath)) {
+        warnings.push(
+          `legacy Antigravity entry found in ${legacyPath}; Antigravity CLI/App/IDE now share ${filePath}`,
+        );
+      }
+
+      const steps = [
+        {
+          kind: 'json-mcp',
+          filePath,
+          apply() {
+            const result = mergeJsonMcpFile(filePath, entry, { create: true });
+            return {
+              ...result,
+              entry,
+              ...(warnings.length ? { warnings } : {}),
+              write: () => writeJsonAtomic(filePath, result.doc),
+            };
+          },
+        },
+      ];
+
+      let rulesPath = null;
+      if (projectScope) {
+        rulesPath = antigravityMod.resolveAntigravityProjectRulesPath(resolvedProjectRoot);
+        steps.push({
+          kind: 'antigravity-rules',
+          filePath: rulesPath,
+          apply() {
+            const text = antigravityMod.renderAntigravityRules(resolvedProjectRoot, { home });
+            const result = antigravityMod.mergeRulesFile(rulesPath, text, { existsFn: exists });
+            return {
+              ...result,
+              write: () => writeTextAtomic(rulesPath, result.text),
+            };
+          },
+        });
+      }
+
+      return {
+        kind: projectScope ? 'antigravity-project' : 'json-mcp',
+        filePath,
+        entry,
+        summary: projectScope
+          ? `merge mcpServers.astrolabe into ${filePath} + write ${rulesPath}`
+          : `merge mcpServers.astrolabe into ${filePath}`,
+        steps,
+        apply() {
+          if (steps.length === 1) {
+            return steps[0].apply();
+          }
+          const results = steps.map((s) => s.apply());
+          const primary = results[0];
+          return {
+            ...primary,
+            results,
+            write: () => {
+              for (const r of results) {
+                if (!r.skipped && r.write) r.write();
+              }
+            },
+          };
+        },
+      };
+    },
+  },
 
 ];
 
@@ -1928,4 +2048,14 @@ module.exports = {
   checkCursorApprovalFile: cursorMod.checkApprovalFile,
   removeAstrolabeFromCursorDisabled: cursorMod.removeAstrolabeFromDisabled,
   enableCursorApproval: cursorMod.enableCursorApproval,
+  // Antigravity helpers (tests)
+  resolveAntigravityConfigDir: antigravityMod.resolveAntigravityConfigDir,
+  resolveAntigravityMcpPath: antigravityMod.resolveAntigravityMcpPath,
+  resolveLegacyAntigravityMcpPath: antigravityMod.resolveLegacyAntigravityMcpPath,
+  resolveAntigravityProjectMcpPath: antigravityMod.resolveAntigravityProjectMcpPath,
+  resolveAntigravityProjectRulesPath: antigravityMod.resolveAntigravityProjectRulesPath,
+  detectAntigravity: antigravityMod.detectAntigravity,
+  antigravityServerEntry: antigravityMod.antigravityServerEntry,
+  hasLegacyAntigravityEntry: antigravityMod.hasLegacyAntigravityEntry,
+  renderAntigravityRules: antigravityMod.renderAntigravityRules,
 };

@@ -11,14 +11,14 @@ It is a single Rust binary (`astrolabe`) that indexes your repo with tree-sitter
 
 | | |
 |---|---|
-| Latest release | [v0.18.1](https://github.com/wojiushirencai/Astrolabe/releases/tag/v0.18.1), published 2026-11-30 |
+| Latest release | [v0.18.2](https://github.com/wojiushirencai/Astrolabe/releases/tag/v0.18.2), published 2026-12-23 |
 | What it exposes | 7 MCP tools (short names): `resolve_contx`, `search_code`, `find_symbol`, `find_refs`, `goto_def`, `get_diag`, `get_lang` (legacy long names still work as aliases) |
 | `tools/list` size | about 3.6 KB compact JSON (3,607 B measured on Linux for v0.16.0; not re-measured on macOS) |
 | Binary | one executable, no runtime; release archives are 7.4–9.1 MB, the unpacked Linux x64 binary is about 50 MB |
 | Platforms | macOS arm64/x64, Linux x64 (glibc/musl), Linux arm64, Windows x64 |
 | Languages | 18 matrix rows incl. Python, Go, Rust, Java, TypeScript/JavaScript, C/C++, Swift, Objective-C, PHP, Vue, Dart, C#, VB.NET, Kotlin, Shell, Ruby, Lua, Protobuf |
 | Needs an API key / network? | No. Indexing and search do not call an LLM. (The model that reads the results still spends tokens.) |
-| Clients documented | Claude Code, Cursor, Codex, Windsurf/Cline/Roo Code/Continue, OpenCode, DeepSeek Harness, Codebuddy, Grok Build, Kimi Code, ZCode |
+| Clients documented | Claude Code, Cursor, Codex, Google Antigravity (CLI & App), Windsurf/Cline/Roo Code/Continue, OpenCode, DeepSeek Harness, Codebuddy, Grok Build, Kimi Code, ZCode |
 | License | MIT OR Apache-2.0 |
 | Tests | `cargo test --workspace -- --list` lists 1,117 test cases (2026-10-18) |
 
@@ -67,7 +67,7 @@ claude mcp add --scope user astrolabe -- npx -y @zlnap/astrolabe . --context=cla
 ```
 
 Cursor (`.cursor/mcp.json`): `{"mcpServers":{"astrolabe":{"command":"astrolabe","args":[".","--context=cursor"]}}}`.  
-Codex, Windsurf, OpenCode, DSH, Codebuddy, Grok, Kimi, ZCode and others: [docs/INSTALL_GUIDE.md](docs/INSTALL_GUIDE.md#2-client-configuration). Flags: `--yes`, `--clients=…`, `--dry-run`, `--native`, `--list`, `--remove-hooks`, `--no-cursor-permissions`.
+Codex, Antigravity (CLI & App), Windsurf, OpenCode, DSH, Codebuddy, Grok, Kimi, ZCode and others: [docs/INSTALL_GUIDE.md](docs/INSTALL_GUIDE.md#2-client-configuration). Flags: `--yes`, `--clients=…`, `--dry-run`, `--native`, `--list`, `--remove-hooks`, `--no-cursor-permissions`, `--scope=global|project`.
 
 **3. Verify.** `astrolabe --version` prints the version; in your client, ask it to call `get_lang` or `search_code`. Restart the client session after `setup`.
 
