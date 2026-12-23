@@ -2816,6 +2816,33 @@ confidence: unknown"
         self.remember_symbol_anchor(root, &s.name, file.path.as_str(), Some(line));
     }
 
+    /// True when a multi-project `root` argument names the workspace parent
+    /// itself (`"."` or the parent directory) rather than a sub-repo.
+    fn is_workspace_parent_root(&self, root: &str) -> bool {
+        if self.dispatch.is_none() {
+            return false;
+        }
+        let root = root.trim();
+        let trimmed = if root.len() > 1 {
+            root.trim_end_matches(['/', '\\'])
+        } else {
+            root
+        };
+        if matches!(trimmed, "." | "./") {
+            return true;
+        }
+        let parent = self.primary.root.as_path();
+        let candidate = Path::new(trimmed);
+        if astrolabe_core::paths::paths_eq_normalized(candidate, parent) {
+            return true;
+        }
+        candidate.is_absolute()
+            && match (candidate.canonicalize(), parent.canonicalize()) {
+                (Ok(a), Ok(b)) => astrolabe_core::paths::paths_eq_normalized(&a, &b),
+                _ => false,
+            }
+    }
+
     /// Resolve which sub-repo a call targets. Priority: explicit `root` >
     /// `path` (absolute under a child, or starting with the child's name,
     /// rewritten to a child-relative path) > task-text mention (only when
@@ -2836,7 +2863,13 @@ confidence: unknown"
                 note: None,
             });
         };
-        let root = root.map(str::trim).filter(|r| !r.is_empty());
+        // The workspace parent (or ".") is not a sub-repo: treat it as "root
+        // not given" so path-prefix routing, task-text routing and the sole
+        // resident still apply. Unknown names stay a hard error below.
+        let root = root
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .filter(|r| !self.is_workspace_parent_root(r));
         let disp = dispatch
             .dispatcher
             .lock()
@@ -3525,6 +3558,9 @@ fn hide_unadvertised_params(schema: &mut Value, multi_root: bool) {
     }
 }
 
+/// Appended to `path` / `path_filter` descriptions in multi-project catalogs.
+const MULTI_PROJECT_PATH_HINT: &str = " When root is set, omit the <sub-repo>/ prefix.";
+
 /// Enrich tool descriptions and `root`/`index_root` property descriptions for
 /// multi-project dispatcher sessions (single-repo catalogs stay untouched).
 fn apply_multi_project_tool_metadata(
@@ -3566,14 +3602,23 @@ fn apply_multi_project_tool_metadata(
         if let Some(Value::Object(root_prop)) = props.get_mut("root") {
             let root_desc = if name == "search_code" {
                 format!(
-                    "Sub-repo name, abs path, or \"*\" (or omit) to search all sub-repos. Available: {avail}."
+                    "Sub-repo name, child abs path (never the workspace parent), or \"*\" (or omit) to search all sub-repos. Available: {avail}."
                 )
             } else {
                 format!(
-                    "Sub-repo name or abs path (or prefix path/path_filter with <sub-repo>/). Available: {avail}."
+                    "Sub-repo name or child abs path (never the workspace parent), or omit root and prefix path/path_filter with <sub-repo>/. Available: {avail}."
                 )
             };
             root_prop.insert("description".to_string(), Value::String(root_desc));
+        }
+        for key in ["path", "path_filter"] {
+            if let Some(Value::Object(prop)) = props.get_mut(key) {
+                let updated = match prop.get("description").and_then(Value::as_str) {
+                    Some(base) => format!("{base}{MULTI_PROJECT_PATH_HINT}"),
+                    None => MULTI_PROJECT_PATH_HINT.trim_start().to_string(),
+                };
+                prop.insert("description".to_string(), Value::String(updated));
+            }
         }
         if let Some(Value::Object(index_root_prop)) = props.get_mut("index_root") {
             index_root_prop.insert(
@@ -4077,8 +4122,10 @@ struct RouteOutcome {
     note: Option<String>,
 }
 
-/// An absolute `path` under `child` becomes child-relative; anything else is
-/// returned unchanged.
+/// With an explicit `root`, make `path` / `path_filter` child-relative: an
+/// absolute path under `child` loses the child prefix, and a redundant leading
+/// `<child-name>/` is dropped (see [`strip_redundant_child_prefix`]). Anything
+/// else is returned unchanged. An empty result means "no filter".
 fn relativize_to_child(child: &Path, path: &str) -> String {
     let p = Path::new(path.trim());
     if p.is_absolute() {
@@ -4086,7 +4133,46 @@ fn relativize_to_child(child: &Path, path: &str) -> String {
             return rel.to_string_lossy().replace('\\', "/");
         }
     }
-    path.to_string()
+    strip_redundant_child_prefix(child, path).unwrap_or_else(|| path.to_string())
+}
+
+/// Models often pass both `root="ai-proxy"` and `path_filter="ai-proxy/..."`.
+/// Drop the leading `<child-name>/` when it cannot be a real path inside the
+/// child; return `None` to keep the caller's path untouched.
+///
+/// Let `name` be the child directory name and `norm` the path with `\\` as `/`
+/// and leading `./` removed:
+/// - `norm` is neither `name` nor starts with `name/`: keep.
+/// - `<child>/<name>` does not exist: the prefix is redundant, strip it
+///   (`name` or `name/` alone becomes `""`, i.e. no filter).
+/// - `<child>/<name>` exists (a repo `foo` with a real `foo/` dir): the literal
+///   path wins. Keep when `<child>/<norm>` exists; otherwise strip only if the
+///   stripped remainder exists (`foo/bar.rs` meaning `<child>/bar.rs`); in all
+///   other cases keep, so `foo/foo/x` style paths are never rewritten.
+fn strip_redundant_child_prefix(child: &Path, path: &str) -> Option<String> {
+    let name = crate::roots::child_dir_name(child)?;
+    let slashed = path.trim().replace('\\', "/");
+    let mut norm = slashed.as_str();
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest;
+    }
+    let rest = if norm == name {
+        ""
+    } else {
+        norm.strip_prefix(name.as_str())?.strip_prefix('/')?
+    };
+    let rest = rest.trim_start_matches('/');
+    let literal_dir_exists = child.join(&name).exists();
+    if rest.is_empty() {
+        return (!literal_dir_exists).then(String::new);
+    }
+    if !literal_dir_exists {
+        return Some(rest.to_string());
+    }
+    if child.join(norm).exists() {
+        return None;
+    }
+    child.join(rest).exists().then(|| rest.to_string())
 }
 
 /// Validate and normalize in the requested root BEFORE translating into a
@@ -4860,6 +4946,16 @@ impl AstrolabeServer {
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|s| !s.is_empty());
+
+            // root = workspace parent (or ".") means "no sub-repo chosen": fall
+            // through to path-prefix routing / cross-child search.
+            if params
+                .root
+                .as_deref()
+                .is_some_and(|r| self.is_workspace_parent_root(r))
+            {
+                params.root = None;
+            }
 
             if !has_index_root {
                 if let Some(dispatch) = self.dispatch.clone() {
@@ -13368,6 +13464,466 @@ mod mcp_routing_tests {
         assert!(!bare.contains("matches no"), "{bare}");
         server.stop_watching();
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// Multi-project server whose children carry extra files (paths relative
+    /// to the parent). Every child gets a `.git` dir.
+    fn multi_server_with_files(
+        names: &[&str],
+        files: &[(&str, &str)],
+    ) -> (AstrolabeServer, PathBuf) {
+        let parent = tmp("multi_files");
+        let mut children = Vec::new();
+        for name in names {
+            let dir = parent.join(name);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            children.push(dir);
+        }
+        for (rel, body) in files {
+            let path = parent.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let mut server = AstrolabeServer::with_multi_project_knobs(
+            parent.clone(),
+            children,
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.structured_output = false;
+        server.start_indexing();
+        (server, parent)
+    }
+
+    fn route_path_of(
+        server: &AstrolabeServer,
+        root: Option<&str>,
+        path: Option<&str>,
+    ) -> (String, Option<String>) {
+        let route = server
+            .resolve_call_root(None, root, path, None)
+            .unwrap_or_else(|e| panic!("route refused: {}", text(&e)));
+        (route.hint, route.path)
+    }
+
+    #[test]
+    fn explicit_root_strips_redundant_sub_repo_prefix_from_path_filter_and_path() {
+        let (server, parent) = multi_server_with_files(
+            &["ai-proxy", "web"],
+            &[
+                (
+                    "ai-proxy/relay/channel/x.rs",
+                    "pub fn relay_marker() -> u8 {\n    1\n}\n",
+                ),
+                ("ai-proxy/src/main.rs", "pub fn main_marker() {}\n"),
+                (
+                    "ai-proxy/responses.go",
+                    "package p\nfunc ResponsesMarker() {}\n",
+                ),
+                (
+                    "web/src/lib.rs",
+                    "pub fn relay_marker() -> u8 {\n    2\n}\n",
+                ),
+            ],
+        );
+        let child = parent.join("ai-proxy");
+        let hint = child.to_string_lossy().into_owned();
+
+        // search_code: duplicated prefix hits the sub-repo file, not "matches no".
+        for filter in [
+            "ai-proxy/relay/channel",
+            "ai-proxy/relay",
+            "./ai-proxy/relay/channel/",
+            "ai-proxy\\relay\\channel",
+            "relay/channel",
+        ] {
+            let out = until_ready(|| {
+                server.search_code(Parameters(SearchParams {
+                    root: Some("ai-proxy".into()),
+                    path_filter: Some(filter.into()),
+                    context_lines: Some(0),
+                    ..search_params("relay_marker")
+                }))
+            });
+            assert!(
+                out.starts_with(&format!("index_root: {}", child.display())),
+                "{filter}: {out}"
+            );
+            assert!(out.contains("relay/channel/x.rs"), "{filter}: {out}");
+            assert!(!out.contains("matches no"), "{filter}: {out}");
+            assert!(!out.contains("web/"), "{filter}: {out}");
+        }
+        let go = until_ready(|| {
+            server.search_code(Parameters(SearchParams {
+                root: Some("ai-proxy".into()),
+                path_filter: Some("ai-proxy/responses.go".into()),
+                context_lines: Some(0),
+                ..search_params("ResponsesMarker")
+            }))
+        });
+        assert!(
+            go.contains("responses.go") && !go.contains("matches no"),
+            "{go}"
+        );
+
+        // find_symbol shares the same routing.
+        let found = until_ready(|| {
+            server.find_symbol(Parameters(sym(
+                "relay_marker",
+                Some("ai-proxy"),
+                Some("ai-proxy/relay"),
+            )))
+        });
+        assert!(
+            found.contains("relay_marker") && found.contains("relay/channel/x.rs"),
+            "{found}"
+        );
+        assert!(!found.contains("matches no"), "{found}");
+
+        // Bare / trailing-slash child name is the same as no filter at all.
+        for filter in ["ai-proxy", "ai-proxy/", "./ai-proxy/", "ai-proxy\\"] {
+            assert_eq!(
+                route_path_of(&server, Some("ai-proxy"), Some(filter)),
+                (hint.clone(), None),
+                "{filter}"
+            );
+            let out = until_ready(|| {
+                server.search_code(Parameters(SearchParams {
+                    root: Some("ai-proxy".into()),
+                    path_filter: Some(filter.into()),
+                    context_lines: Some(0),
+                    ..search_params("relay_marker")
+                }))
+            });
+            assert!(out.contains("relay/channel/x.rs"), "{filter}: {out}");
+            assert!(!out.contains("matches no"), "{filter}: {out}");
+        }
+
+        // The shared resolver (find_refs / goto_def / get_diag path argument,
+        // resolve_contx path_filter) rewrites path the same way.
+        assert_eq!(
+            route_path_of(&server, Some("ai-proxy"), Some("ai-proxy/src/main.rs")),
+            (hint.clone(), Some("src/main.rs".to_string()))
+        );
+        assert_eq!(
+            route_path_of(&server, Some("AI-Proxy"), Some("ai-proxy/src/main.rs")),
+            (hint.clone(), Some("src/main.rs".to_string()))
+        );
+        // Already child-relative, absolute and non-prefixed paths are untouched.
+        assert_eq!(
+            route_path_of(&server, Some("ai-proxy"), Some("src/main.rs")),
+            (hint.clone(), Some("src/main.rs".to_string()))
+        );
+        assert_eq!(
+            route_path_of(
+                &server,
+                Some("ai-proxy"),
+                Some(child.join("src/main.rs").to_str().unwrap())
+            ),
+            (hint.clone(), Some("src/main.rs".to_string()))
+        );
+        assert_eq!(
+            route_path_of(&server, Some("ai-proxy"), Some("ai-proxy-extra/x")),
+            (hint.clone(), Some("ai-proxy-extra/x".to_string()))
+        );
+        // Without root the existing path-prefix routing is unchanged.
+        assert_eq!(
+            route_path_of(&server, None, Some("ai-proxy/src/main.rs")),
+            (hint.clone(), Some("src/main.rs".to_string()))
+        );
+        // Tool-level: path argument of the precise tools no longer fails routing.
+        let diag = text(
+            &server.get_diag(Parameters(crate::precise_tools::GetDiagParams {
+                root: Some("ai-proxy".into()),
+                index_root: None,
+                path: "ai-proxy/src/main.rs".into(),
+                severity: None,
+                budget_tokens: 400,
+                lsp: None,
+            })),
+        );
+        assert!(
+            !diag.contains("matches no") && !diag.contains("cannot route"),
+            "{diag}"
+        );
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn redundant_prefix_strip_never_rewrites_real_same_named_paths() {
+        // Repo `alpha` really contains alpha/mod.rs and alpha/alpha/mod.rs.
+        let (server, parent) = multi_server_with_files(
+            &["alpha", "beta"],
+            &[
+                ("alpha/alpha/mod.rs", "pub fn nested_marker() {}\n"),
+                ("alpha/alpha/deep/x.rs", "pub fn deep_marker() {}\n"),
+                ("alpha/mod.rs", "pub fn top_marker() {}\n"),
+                ("alpha/only_top.rs", "pub fn only_top_marker() {}\n"),
+                ("alpha/src/lib.rs", "pub fn alpha_lib() {}\n"),
+                ("beta/src/lib.rs", "pub fn beta_lib() {}\n"),
+            ],
+        );
+        let hint = parent.join("alpha").to_string_lossy().into_owned();
+        let keep = |p: &str| (hint.clone(), Some(p.to_string()));
+
+        // alpha/alpha/mod.rs exists => "alpha/mod.rs" is a real path, not stripped.
+        assert_eq!(
+            route_path_of(&server, Some("alpha"), Some("alpha/mod.rs")),
+            keep("alpha/mod.rs")
+        );
+        assert_eq!(
+            route_path_of(&server, Some("alpha"), Some("alpha/deep")),
+            keep("alpha/deep")
+        );
+        // A doubled prefix over the real alpha/alpha/mod.rs: <alpha>/alpha/alpha/mod.rs
+        // does not exist but the remainder <alpha>/alpha/mod.rs does => strip one level.
+        assert_eq!(
+            route_path_of(&server, Some("alpha"), Some("alpha/alpha/mod.rs")),
+            keep("alpha/mod.rs")
+        );
+        // The real directory itself: literal wins over "no filter".
+        assert_eq!(
+            route_path_of(&server, Some("alpha"), Some("alpha")),
+            keep("alpha")
+        );
+        assert_eq!(
+            route_path_of(&server, Some("alpha"), Some("alpha/")),
+            keep("alpha/")
+        );
+        // alpha/only_top.rs does not exist literally but <alpha>/only_top.rs does => strip.
+        assert_eq!(
+            route_path_of(&server, Some("alpha"), Some("alpha/only_top.rs")),
+            keep("only_top.rs")
+        );
+        assert_eq!(
+            route_path_of(&server, Some("alpha"), Some("alpha/src/lib.rs")),
+            keep("src/lib.rs")
+        );
+        // Neither interpretation exists (e.g. a partial/substring filter): keep as typed.
+        assert_eq!(
+            route_path_of(&server, Some("alpha"), Some("alpha/zzz")),
+            keep("alpha/zzz")
+        );
+
+        // End to end: the real alpha/mod.rs is searchable through the literal path.
+        let nested = until_ready(|| {
+            server.search_code(Parameters(SearchParams {
+                root: Some("alpha".into()),
+                path_filter: Some("alpha/mod.rs".into()),
+                context_lines: Some(0),
+                ..search_params("nested_marker")
+            }))
+        });
+        assert!(
+            nested.contains("alpha/mod.rs") && !nested.contains("matches no"),
+            "{nested}"
+        );
+        let top = until_ready(|| {
+            server.search_code(Parameters(SearchParams {
+                root: Some("alpha".into()),
+                path_filter: Some("alpha/only_top.rs".into()),
+                context_lines: Some(0),
+                ..search_params("only_top_marker")
+            }))
+        });
+        assert!(
+            top.contains("only_top.rs") && !top.contains("matches no"),
+            "{top}"
+        );
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+
+        // Pure helper: child without a same-named dir always strips; bare name => "".
+        let dir = tmp("strip_helper");
+        let child = dir.join("foo");
+        std::fs::create_dir_all(child.join("src")).unwrap();
+        assert_eq!(
+            strip_redundant_child_prefix(&child, "foo/src/a.rs").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            strip_redundant_child_prefix(&child, "./foo/src").as_deref(),
+            Some("src")
+        );
+        assert_eq!(
+            strip_redundant_child_prefix(&child, "foo\\src\\a.rs").as_deref(),
+            Some("src\\a.rs".replace('\\', "/").as_str())
+        );
+        assert_eq!(
+            strip_redundant_child_prefix(&child, "foo").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            strip_redundant_child_prefix(&child, "foo/").as_deref(),
+            Some("")
+        );
+        assert_eq!(strip_redundant_child_prefix(&child, "src/a.rs"), None);
+        assert_eq!(strip_redundant_child_prefix(&child, "foobar/a.rs"), None);
+        // foo/foo exists: literal wins; remainder-only match strips; otherwise keep.
+        std::fs::create_dir_all(child.join("foo")).unwrap();
+        std::fs::write(child.join("foo/bar.rs"), "").unwrap();
+        std::fs::write(child.join("baz.rs"), "").unwrap();
+        assert_eq!(strip_redundant_child_prefix(&child, "foo/bar.rs"), None);
+        assert_eq!(
+            strip_redundant_child_prefix(&child, "foo/baz.rs").as_deref(),
+            Some("baz.rs")
+        );
+        assert_eq!(strip_redundant_child_prefix(&child, "foo/nope.rs"), None);
+        assert_eq!(strip_redundant_child_prefix(&child, "foo"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_parent_or_dot_root_is_treated_as_unspecified() {
+        let (server, parent) = multi_server_with_files(
+            &["ai-proxy", "web"],
+            &[
+                ("ai-proxy/relay/x.rs", "pub fn parent_marker() {}\n"),
+                ("web/src/lib.rs", "pub fn parent_marker_web() {}\n"),
+            ],
+        );
+        let proxy_hint = parent.join("ai-proxy").to_string_lossy().into_owned();
+        let parent_str = parent.to_str().unwrap().to_string();
+        let parent_slash = format!("{parent_str}/");
+
+        // Nothing to route on and nothing resident yet: the usual candidate
+        // list, not "matches no sub-repo". (Checked first; later searches make a
+        // child resident, and a sole resident would then serve the call.)
+        for root in [parent_str.as_str(), parent_slash.as_str(), ".", "./"] {
+            let msg = refusal(server.resolve_call_root(None, Some(root), None, None));
+            assert!(
+                msg.contains("cannot route") && msg.contains("root"),
+                "{root}: {msg}"
+            );
+            assert!(!msg.contains("matches no sub-repo"), "{root}: {msg}");
+        }
+
+        for root in [parent_str.as_str(), parent_slash.as_str(), ".", "./"] {
+            // Path prefix routes to the child exactly like an omitted root.
+            assert_eq!(
+                route_path_of(&server, Some(root), Some("ai-proxy/relay")),
+                (proxy_hint.clone(), Some("relay".to_string())),
+                "{root}"
+            );
+            // search_code without a sub-repo prefix runs the cross-child search.
+            let all = text(&server.search_code(Parameters(SearchParams {
+                root: Some(root.into()),
+                context_lines: Some(0),
+                ..search_params("parent_marker")
+            })));
+            assert!(
+                all.contains("ai-proxy/relay/x.rs") && all.contains("web/src/lib.rs"),
+                "{root}: {all}"
+            );
+            assert!(!all.contains("matches no sub-repo"), "{root}: {all}");
+
+            // With a sub-repo prefixed path_filter it narrows to that child.
+            let one = until_ready(|| {
+                server.search_code(Parameters(SearchParams {
+                    root: Some(root.into()),
+                    path_filter: Some("ai-proxy/relay".into()),
+                    context_lines: Some(0),
+                    ..search_params("parent_marker")
+                }))
+            });
+            assert!(
+                one.starts_with(&format!("index_root: {proxy_hint}")) && one.contains("relay/x.rs"),
+                "{root}: {one}"
+            );
+            assert!(!one.contains("web/"), "{root}: {one}");
+        }
+
+        // find_symbol with the parent as root + prefixed path_filter routes too.
+        let sym_out = until_ready(|| {
+            server.find_symbol(Parameters(sym(
+                "parent_marker",
+                Some(parent_str.as_str()),
+                Some("ai-proxy/relay"),
+            )))
+        });
+        assert!(sym_out.contains("parent_marker"), "{sym_out}");
+
+        // Unknown names are still a hard error, with the candidate list.
+        let bad = refusal(server.resolve_call_root(None, Some("unknown-repo"), None, None));
+        assert!(
+            bad.contains("root `unknown-repo` matches no sub-repo."),
+            "{bad}"
+        );
+        assert!(bad.contains("ai-proxy") && bad.contains("web"), "{bad}");
+        let bad_search = text(&server.search_code(Parameters(SearchParams {
+            root: Some("unknown-repo".into()),
+            ..search_params("parent_marker")
+        })));
+        assert!(bad_search.contains("matches no sub-repo"), "{bad_search}");
+
+        // A sibling directory next to the workspace is not the parent either.
+        let outside = parent.parent().unwrap().to_string_lossy().into_owned();
+        let bad_outside = refusal(server.resolve_call_root(None, Some(&outside), None, None));
+        assert!(bad_outside.contains("matches no sub-repo"), "{bad_outside}");
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+
+        // Single-repo servers never treat anything as a parent root.
+        let single_dir = tmp("single_parent_root");
+        std::fs::create_dir_all(single_dir.join(".git")).unwrap();
+        let single = AstrolabeServer::new_with_knobs(single_dir.clone(), quiet_knobs(), 8 << 20);
+        assert!(!single.is_workspace_parent_root("."));
+        assert!(!single.is_workspace_parent_root(single_dir.to_str().unwrap()));
+        single.stop_watching();
+        let _ = std::fs::remove_dir_all(&single_dir);
+    }
+
+    #[test]
+    fn multi_project_schema_hints_root_and_prefix_while_single_repo_is_unchanged() {
+        let (multi, parent) = multi_server(&["alpha", "beta"]);
+        let hint = " When root is set, omit the <sub-repo>/ prefix.";
+        let prop_desc = |tool: &rmcp::model::Tool, prop: &str| -> Option<String> {
+            tool.input_schema
+                .get("properties")
+                .and_then(|p| p.get(prop))
+                .and_then(|p| p.get("description"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let mut seen_path_props = 0;
+        for tool in multi.listed_tools() {
+            let name = tool.name.to_string();
+            let root_desc = prop_desc(&tool, "root").unwrap_or_default();
+            assert!(
+                root_desc.contains("child abs path (never the workspace parent)"),
+                "{name}: {root_desc}"
+            );
+            assert!(
+                !root_desc.contains("name or abs path"),
+                "{name}: {root_desc}"
+            );
+            for prop in ["path", "path_filter"] {
+                if let Some(desc) = prop_desc(&tool, prop) {
+                    seen_path_props += 1;
+                    assert!(desc.ends_with(hint), "{name}.{prop}: {desc}");
+                }
+            }
+        }
+        assert!(seen_path_props >= 5, "{seen_path_props}");
+        multi.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+
+        // Single-repo catalogs advertise no root and none of the multi-project hints.
+        let single_dir = tmp("single_schema_hint");
+        let single = AstrolabeServer::new(single_dir.clone());
+        for tool in single.listed_tools() {
+            let json = serde_json::to_string(&*tool.input_schema).unwrap();
+            assert!(!json.contains("sub-repo"), "{}: {json}", tool.name);
+            assert!(!json.contains("workspace parent"), "{}: {json}", tool.name);
+            assert!(tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("root"))
+                .is_none());
+        }
+        single.stop_watching();
+        let _ = std::fs::remove_dir_all(&single_dir);
     }
 
     fn search_params(query: &str) -> SearchParams {

@@ -718,7 +718,7 @@ function applyMultiProjectCursorL1(body, root, children) {
   const block = [
     `Multi-project workspace (${children.length} git sub-repos: ${childList}):`,
     '- Cross-repo search: search_code with omitted root or root="*" searches across all git sub-repos (resident indexed + bounded on-disk scan); results report <sub-repo>/<rel> paths usable directly in find_symbol/find_refs/goto_def/get_diag/Read.',
-    '- Single sub-repo (indexed, symbol-aware): pass root="<sub-repo>" or a path/path_filter starting with "<sub-repo>/" (or absolute path under it). The query string is not a routing hint. Up to 3 sub-repos stay resident at once — narrow to the relevant sub-repo instead of fanning out across every child; once 1 sub-repo is active, non-search tools default to that sole resident sub-repo.',
+    '- Single sub-repo (indexed, symbol-aware): pass root="<sub-repo>" or a path/path_filter starting with "<sub-repo>/" (or absolute path under it); when root is set, omit the <sub-repo>/ prefix in path/path_filter. The query string is not a routing hint. Up to 3 sub-repos stay resident at once — narrow to the relevant sub-repo instead of fanning out across every child; once 1 sub-repo is active, non-search tools default to that sole resident sub-repo.',
     `- Non-git sibling dirs under ${root} are not indexed; use built-in Grep/Read for them (or pass index_root if marked with .astrolabe/project.yml).`,
   ].join('\n');
   const normalized = body.replace(/\r\n/g, '\n');
