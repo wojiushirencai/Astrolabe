@@ -21,7 +21,7 @@ fn fixture(files: &[(&str, String)], ready: bool) -> (AstrolabeServer, PathBuf) 
         std::fs::write(path, content).unwrap();
     }
     let mut server = AstrolabeServer::new_with_cache_budget(dir.clone(), 8 << 20);
-    server.structured_output = true;
+    server.set_structured_output(true);
     if ready {
         *server.primary.state.write().unwrap() =
             IndexState::Ready(Arc::new(crate::index::build(&dir).unwrap()));

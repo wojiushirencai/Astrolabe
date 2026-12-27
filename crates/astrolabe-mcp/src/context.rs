@@ -63,6 +63,18 @@ impl ClientContext {
         BUILTINS.iter().map(|(n, _)| *n).collect()
     }
 
+    /// Map an MCP `initialize` `clientInfo.name` to a built-in client context
+    /// (case-insensitive). Unknown clients return `None`, keeping the
+    /// client-agnostic `default` context.
+    pub fn from_client_info(client_name: &str) -> Option<Self> {
+        match client_name.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude code" => Self::builtin("claude-code"),
+            "cursor" | "cursor-vscode" | "cursor-agent" => Self::builtin("cursor"),
+            "codex" | "codex-mcp-client" | "openai-codex" => Self::builtin("codex"),
+            _ => None,
+        }
+    }
+
     /// Load a built-in name, or a YAML file when `name_or_path` looks like a path.
     pub fn load(name_or_path: &str) -> anyhow::Result<Self> {
         let trimmed = name_or_path.trim();
@@ -487,5 +499,55 @@ excluded_tools:
         assert_eq!(ctx.load_key, "oaicompat-agent");
         assert!(ctx.openai_tool_compatible());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_client_info_matches_known_clients_case_insensitively() {
+        for name in ["claude-code", "Claude-Code", "CLAUDE-CODE", "claude code", "Claude Code", "  Claude-Code  "] {
+            let ctx = ClientContext::from_client_info(name).expect(name);
+            assert_eq!(ctx.name, "claude-code", "{name}");
+        }
+        for name in [
+            "cursor",
+            "Cursor",
+            "CURSOR",
+            " cursor ",
+            "cursor-vscode",
+            "Cursor-VSCode",
+            "cursor-agent",
+            "CURSOR-AGENT",
+        ] {
+            let ctx = ClientContext::from_client_info(name).expect(name);
+            assert_eq!(ctx.name, "cursor", "{name}");
+        }
+        for name in [
+            "codex",
+            "Codex",
+            "CODEX",
+            "codex-mcp-client",
+            "Codex-MCP-Client",
+            "openai-codex",
+            "OpenAI-Codex",
+            "  OPENAI-CODEX ",
+        ] {
+            let ctx = ClientContext::from_client_info(name).expect(name);
+            assert_eq!(ctx.name, "codex", "{name}");
+            assert!(ctx.openai_tool_compatible(), "{name}");
+        }
+        for unknown in [
+            "",
+            "   ",
+            "antigravity",
+            "claude-desktop",
+            "windsurf",
+            "zed",
+            "default",
+            "readonly",
+        ] {
+            assert!(
+                ClientContext::from_client_info(unknown).is_none(),
+                "expected None for `{unknown}`"
+            );
+        }
     }
 }

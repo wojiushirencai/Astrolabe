@@ -39,13 +39,19 @@ impl Server {
     }
 
     fn spawn_at(root: PathBuf) -> Self {
+        Self::spawn_with_args(root, &["."])
+    }
+
+    fn spawn_with_args(root: PathBuf, args: &[&str]) -> Self {
         // Mirror Claude Code's global config: `args: ["."]` plus the client's cwd.
         let mut child = Command::new(env!("CARGO_BIN_EXE_astrolabe"))
-            .arg(".")
+            .args(args)
             .current_dir(&root)
             .env("RUST_LOG", "warn")
             .env_remove("ASTROLABE_STRUCTURED")
             .env_remove("ASTROLABE_ROOT")
+            .env_remove("ASTROLABE_CONTEXT")
+            .env_remove("ASTROLABE_ALWAYS_LOAD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -58,6 +64,36 @@ impl Server {
             stdin,
             stdout,
             root,
+        }
+    }
+
+    fn call_get_lang_ready(&mut self, mut id: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let resp = self.rpc(
+                id,
+                "tools/call",
+                json!({
+                    "name": "get_lang",
+                    "arguments": {"budget_tokens": 2500}
+                }),
+            );
+            id += 1;
+            assert_eq!(resp.get("error"), None, "tools/call protocol error: {resp}");
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            let still_building = text.contains("Index is building in the background")
+                || text.to_lowercase().contains("still building")
+                || text.to_lowercase().contains("index is building");
+            if !still_building {
+                return resp;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for index; last response: {resp}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -493,6 +529,8 @@ fn spawn_unattached_stdio_case(max_root_files: Option<&str>, create_files: usize
         .env_remove("ASTROLABE_ROOT")
         .env_remove("ASTROLABE_ALLOW_NON_GIT_ROOT")
         .env_remove("ASTROLABE_STRUCTURED")
+        .env_remove("ASTROLABE_CONTEXT")
+        .env_remove("ASTROLABE_ALWAYS_LOAD")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -530,6 +568,7 @@ fn spawn_unattached_stdio_case(max_root_files: Option<&str>, create_files: usize
     );
     assert!(instructions.contains("Pass index_root"), "{instructions}");
     assert!(!instructions.contains("index_root: "), "{instructions}");
+    assert!(!instructions.contains("cd into"), "{instructions}");
     if let Some(limit) = max_root_files {
         assert!(
             instructions.contains(&format!("limit {limit}")),
@@ -557,6 +596,7 @@ fn spawn_unattached_stdio_case(max_root_files: Option<&str>, create_files: usize
         "{omitted_text}"
     );
     assert!(omitted_text.contains("Pass `index_root`"), "{omitted_text}");
+    assert!(!omitted_text.contains("cd into"), "{omitted_text}");
     assert!(
         !omitted_text.starts_with(&format!("index_root: {startup_disp}")),
         "{omitted_text}"
@@ -639,4 +679,273 @@ fn stdio_not_git_cwd_starts_unattached_and_serves_index_root() {
 #[test]
 fn stdio_too_large_cwd_starts_unattached_and_serves_index_root() {
     spawn_unattached_stdio_case(Some("2"), 4);
+}
+
+fn json_has_type_integer(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            match map.get("type") {
+                Some(Value::String(t)) if t == "integer" => return true,
+                Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some("integer")) => {
+                    return true;
+                }
+                _ => {}
+            }
+            map.values().any(json_has_type_integer)
+        }
+        Value::Array(items) => items.iter().any(json_has_type_integer),
+        _ => false,
+    }
+}
+
+/// Spawning `astrolabe .` without `--context` auto-detects known MCP clients
+/// from `initialize.params.clientInfo.name` while keeping unknown clients on
+/// the clean `default` profile.
+#[test]
+fn stdio_initialize_client_info_auto_detects_context() {
+    struct Case {
+        client_name: &'static str,
+        expect_toolsearch: bool,
+        expect_cursor_prefix: bool,
+        expect_always_load: bool,
+        expect_openai_sanitized: bool,
+        expect_structured: bool,
+    }
+    let cases = [
+        Case {
+            client_name: "cursor-vscode",
+            expect_toolsearch: false,
+            expect_cursor_prefix: true,
+            expect_always_load: false,
+            expect_openai_sanitized: false,
+            expect_structured: true,
+        },
+        Case {
+            client_name: "cursor-agent",
+            expect_toolsearch: false,
+            expect_cursor_prefix: true,
+            expect_always_load: false,
+            expect_openai_sanitized: false,
+            expect_structured: true,
+        },
+        Case {
+            client_name: "codex-mcp-client",
+            expect_toolsearch: false,
+            expect_cursor_prefix: false,
+            expect_always_load: false,
+            expect_openai_sanitized: true,
+            expect_structured: true,
+        },
+        Case {
+            client_name: "claude-code",
+            expect_toolsearch: true,
+            expect_cursor_prefix: false,
+            expect_always_load: true,
+            expect_openai_sanitized: false,
+            expect_structured: false,
+        },
+        Case {
+            client_name: "antigravity",
+            expect_toolsearch: false,
+            expect_cursor_prefix: false,
+            expect_always_load: false,
+            expect_openai_sanitized: false,
+            expect_structured: false,
+        },
+    ];
+
+    for case in cases {
+        let client_name = case.client_name;
+        let mut server = Server::spawn();
+        let init = server.rpc(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": client_name, "version": "1.0.0"}
+            }),
+        );
+        assert_eq!(
+            init.get("error"),
+            None,
+            "{client_name}: initialize failed: {init}"
+        );
+        let instructions = init["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default();
+        assert_eq!(
+            instructions.contains("ToolSearch"),
+            case.expect_toolsearch,
+            "{client_name}: ToolSearch mismatch in instructions: {instructions}"
+        );
+        assert_eq!(
+            instructions.contains("mcp__astrolabe__"),
+            case.expect_toolsearch,
+            "{client_name}: mcp__astrolabe__ mismatch in instructions: {instructions}"
+        );
+        assert_eq!(
+            instructions.contains("astrolabe-find_symbol"),
+            case.expect_cursor_prefix,
+            "{client_name}: cursor prefix mismatch in instructions: {instructions}"
+        );
+
+        let list = server.rpc(2, "tools/list", json!({}));
+        assert_tool_catalog(&list);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        for tool in tools {
+            let always_load = tool
+                .get("_meta")
+                .and_then(|m| m.get("anthropic/alwaysLoad"))
+                .and_then(Value::as_bool);
+            if case.expect_always_load {
+                assert_eq!(
+                    always_load,
+                    Some(true),
+                    "{client_name}: {} missing _meta[\"anthropic/alwaysLoad\"] == true: {tool}",
+                    tool["name"]
+                );
+            } else {
+                assert!(
+                    always_load.is_none(),
+                    "{client_name}: {} must omit _meta[\"anthropic/alwaysLoad\"]: {tool}",
+                    tool["name"]
+                );
+            }
+        }
+        let has_integer = json_has_type_integer(&list["result"]["tools"]);
+        if case.expect_openai_sanitized {
+            assert!(
+                !has_integer,
+                "{client_name}: OpenAI-sanitized tools/list must not contain \"integer\": {list}"
+            );
+        } else {
+            assert!(
+                has_integer,
+                "{client_name}: non-OpenAI tools/list should retain integer parameter types: {list}"
+            );
+        }
+
+        let call = server.call_get_lang_ready(3);
+        let structured = call["result"].get("structuredContent");
+        if case.expect_structured {
+            let obj = structured
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("{client_name}: expected structuredContent: {call}"));
+            assert!(obj.get("root").is_some(), "{client_name}: {call}");
+            assert!(obj.get("text").and_then(Value::as_str).is_some(), "{client_name}: {call}");
+        } else {
+            assert!(
+                structured.is_none() || structured == Some(&Value::Null),
+                "{client_name}: expected text-only (no structuredContent): {call}"
+            );
+        }
+    }
+}
+
+/// Explicit `--context=default` locks the server to `default`, overriding
+/// `clientInfo.name` auto-detection.
+#[test]
+fn stdio_explicit_default_context_overrides_client_info() {
+    let mut cc = Server::spawn_with_args(unique_temp_dir(), &["--context=default", "."]);
+    let init = cc.rpc(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "claude-code", "version": "1.0.0"}
+        }),
+    );
+    assert_eq!(init.get("error"), None, "{init}");
+    let instructions = init["result"]["instructions"].as_str().unwrap_or_default();
+    assert!(!instructions.contains("ToolSearch"), "{instructions}");
+    assert!(!instructions.contains("mcp__astrolabe__"), "{instructions}");
+    let list = cc.rpc(2, "tools/list", json!({}));
+    assert_tool_catalog(&list);
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        assert!(
+            tool.get("_meta")
+                .and_then(|m| m.get("anthropic/alwaysLoad"))
+                .is_none(),
+            "explicit --context=default must not inject alwaysLoad: {tool}"
+        );
+    }
+
+    let mut codex = Server::spawn_with_args(unique_temp_dir(), &["--context=default", "."]);
+    let init = codex.rpc(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "codex-mcp-client", "version": "1.0.0"}
+        }),
+    );
+    assert_eq!(init.get("error"), None, "{init}");
+    let list = codex.rpc(2, "tools/list", json!({}));
+    assert_tool_catalog(&list);
+    assert!(
+        json_has_type_integer(&list["result"]["tools"]),
+        "explicit --context=default must not apply codex OpenAI sanitization: {list}"
+    );
+    let call = codex.call_get_lang_ready(3);
+    let structured = call["result"].get("structuredContent");
+    assert!(
+        structured.is_none() || structured == Some(&Value::Null),
+        "explicit --context=default must stay text-only: {call}"
+    );
+}
+
+/// Startup failures still auto-detect Codex from `clientInfo.name` so
+/// `tools/list` receives OpenAI-sanitized schemas while keeping startup-failure
+/// instructions intact.
+#[test]
+fn stdio_startup_failure_auto_detects_codex_tools_list() {
+    let missing = std::env::temp_dir().join("astrolabe-definitely-missing-dir-codex-9f3a");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_astrolabe"))
+        .arg(&missing)
+        .env("RUST_LOG", "warn")
+        .env_remove("ASTROLABE_ROOT")
+        .env_remove("ASTROLABE_CONTEXT")
+        .env_remove("ASTROLABE_ALWAYS_LOAD")
+        .env_remove("ASTROLABE_STRUCTURED")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start astrolabe");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        let line = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut response = String::new();
+        stdout.read_line(&mut response).unwrap();
+        serde_json::from_str(&response).unwrap()
+    };
+
+    let init = rpc(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "codex-mcp-client", "version": "1.0.0"}
+        }),
+    );
+    let instructions = init["result"]["instructions"].as_str().unwrap_or("");
+    assert!(instructions.contains("failed to start"), "{instructions}");
+    assert!(!instructions.contains("ToolSearch"), "{instructions}");
+
+    let list = rpc(2, "tools/list", json!({}));
+    assert_tool_catalog(&list);
+    assert!(
+        !json_has_type_integer(&list["result"]["tools"]),
+        "StartupFailedServer must sanitize tools/list for auto-detected codex: {list}"
+    );
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(1));
 }

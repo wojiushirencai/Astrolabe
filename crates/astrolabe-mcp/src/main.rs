@@ -89,10 +89,10 @@ async fn main() -> anyhow::Result<()> {
                 return Err(error);
             }
             let failure = StartupFailure::new(format!("{error:#}"), 1);
-            return serve_startup_failure(failure, ClientContext::default_builtin()).await;
+            return serve_startup_failure(failure, ClientContext::default_builtin(), false).await;
         }
     };
-    let (requested, context) = match launch {
+    let (requested, context, explicit_context) = match launch {
         Launch::Help => {
             print!("{USAGE}");
             return Ok(());
@@ -154,14 +154,16 @@ async fn main() -> anyhow::Result<()> {
         Launch::Run {
             requested_root,
             context,
-        } => (requested_root, context),
+            explicit_context,
+        } => (requested_root, context, explicit_context),
     };
     let limit = max_root_files_from_env();
     let allow_non_git = allow_non_git_root_from_env();
-    let mut server = match build_server(&requested, context.clone(), limit, allow_non_git) {
-        Ok(server) => server,
-        Err(failure) => return serve_startup_failure(failure, context).await,
-    };
+    let mut server =
+        match build_server(&requested, context.clone(), explicit_context, limit, allow_non_git) {
+            Ok(server) => server,
+            Err(failure) => return serve_startup_failure(failure, context, explicit_context).await,
+        };
     // Indexing is spawn_blocking, so it never stalls stdio. Start it before the
     // accept loop so handshake-less clients can call tools as soon as the graph
     // is ready rather than waiting for a handshake that may never arrive.
@@ -237,6 +239,7 @@ async fn main() -> anyhow::Result<()> {
 fn build_server(
     requested: &Path,
     context: ClientContext,
+    explicit_context: bool,
     limit: u64,
     allow_non_git: bool,
 ) -> Result<AstrolabeServer, StartupFailure> {
@@ -268,20 +271,24 @@ fn build_server(
                 ResolvedRoot::TooLarge { root, .. } | ResolvedRoot::NotGit(root) => root.clone(),
                 _ => unreachable!(),
             };
-            let msg = refuse
-                .refuse_guidance()
-                .expect("TooLarge and NotGit always have guidance");
             if std::io::stdin().is_terminal() {
-                return Err(StartupFailure::new(msg, 2));
+                let refuse_msg = refuse
+                    .refuse_guidance()
+                    .expect("TooLarge and NotGit always have guidance");
+                return Err(StartupFailure::new(refuse_msg, 2));
             }
-            eprintln!("{msg}");
+            let reason = refuse
+                .unattached_reason()
+                .expect("TooLarge and NotGit always have an unattached reason");
             tracing::warn!(
                 root = %root.display(),
+                reason = %reason,
                 "startup root not directly indexable; starting in unattached (on-demand index_root) mode"
             );
-            AstrolabeServer::with_unattached(root, msg, context)
+            AstrolabeServer::with_unattached(root, reason, context)
         }
-    };
+    }
+    .with_explicit_context(explicit_context);
     Ok(server)
 }
 
@@ -293,12 +300,14 @@ fn build_server(
 async fn serve_startup_failure(
     failure: StartupFailure,
     context: ClientContext,
+    explicit_context: bool,
 ) -> anyhow::Result<()> {
     eprintln!("{}", failure.message);
     if std::io::stdin().is_terminal() {
         std::process::exit(failure.code);
     }
-    let handler = StartupFailedServer::new(failure.message, context);
+    let handler =
+        StartupFailedServer::new_with_explicit_context(failure.message, context, explicit_context);
     let service = serve_directly::<RoleServer, _, _, _, _>(handler, rmcp::transport::stdio(), None);
     let cancellation = service.cancellation_token();
     let signal_task = tokio::spawn(async move {
