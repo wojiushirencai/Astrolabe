@@ -88,19 +88,25 @@ npx -y @zlnap/astrolabe setup --yes
 
 **Install without `setup` leaves you with a binary that clients do not call.** Anti-drift PreToolUse hooks have been removed in favor of built-in prompt routing; re-running `setup` (or `astrolabe setup --remove-hooks`) strips legacy Astrolabe hooks from older installs without touching third-party hooks (see [HOOKS.md](HOOKS.md)).
 
-The command detects Claude Code, Cursor, Codex, **Google Antigravity (CLI & App)**, Windsurf, Cline, Roo Code, Continue, **OpenCode**, **DeepSeek Harness (DSH)**, **Codebuddy**, **Grok Build**, **Kimi Code**, and **ZCode** on this machine, lets you multi-select which ones to configure, and **merges** Astrolabe into each client's config (it never wipes other servers). Defaults to `npx -y @zlnap/astrolabe` with the right `--context=` flag when the client has one (Antigravity / Codebuddy / Grok / Kimi / ZCode use the mild `default` context and omit `--context`). Useful flags: `--yes` (all detected), `--clients=cursor,claude-code,antigravity,opencode,dsh,codebuddy,grok,kimicode,zcode`, `--dry-run`, `--native` (use `astrolabe` on PATH), `--list`, `--check-config` (read-only Cursor effective config/approval report; not available in 0.17.10 or earlier), `--remove-hooks` (strip legacy Astrolabe hooks only, preserving third-party hooks), `--no-always-load`, `--no-cursor-permissions`, `--scope=global|project` (Cursor & Antigravity; default global), `--project <dir>` (project root for `--scope=project`; default: cwd's git root).
+The command detects Claude Code, Cursor, Codex, **Google Antigravity (CLI & App)**, Windsurf, Cline, Roo Code, Continue, **OpenCode**, **DeepSeek Harness (DSH)**, **Codebuddy**, **Grok Build**, **Kimi Code**, and **ZCode** on this machine, lets you multi-select which ones to configure, and **merges** Astrolabe losslessly into each client's config (it never wipes other servers or your custom settings). Defaults to `npx -y @zlnap/astrolabe` with the right `--context=` flag when the client has one (Antigravity / Codebuddy / Grok / Kimi / ZCode use the mild, client-agnostic `default` context and omit `--context`; when `--context` is omitted, the server can also auto-detect known hosts from MCP `initialize.clientInfo`). Useful flags: `--yes` (all detected), `--clients=cursor,claude-code,antigravity,opencode,dsh,codebuddy,grok,kimicode,zcode`, `--dry-run`, `--native` (use `astrolabe` on PATH), `--list`, `--check-config` (read-only Cursor effective config/approval report; not available in 0.17.10 or earlier), `--remove-hooks` (strip legacy Astrolabe hooks only, preserving third-party hooks), `--no-always-load`, `--no-cursor-permissions`, `--scope=global|project` (Cursor & Antigravity; default global), `--project <dir>` (project root for `--scope=project`; default: cwd's git root).
+
+**Lossless re-runs, GUI LSP env, and unattached (on-demand) mode:**
+
+- **Lossless merge across all 13 writable harnesses:** re-running `astrolabe setup` preserves your existing `env` (or `environment` for OpenCode V1/V2) with existing user keys always winning, preserves boolean `disabled`, larger timeout values (`timeoutSeconds` / `timeout`), and custom top-level keys (such as `autoApprove` or `startupTimeoutSec`). For Codex and Grok TOML, updating `[mcp_servers.astrolabe]` keeps inline `env = { ... }`, `startup_timeout_sec`, `tool_timeout_sec`, comments, and `[mcp_servers.astrolabe.env]` sub-tables intact.
+- **Shared GUI LSP env probing:** desktop/IDE GUI hosts (`cursor`, `antigravity`, `windsurf`, `cline`, `roo`, `continue`, `zcode`) automatically receive a GUI-safe `PATH` (deduplicated with existing common dev dirs such as Homebrew, Cargo, Go, Python, and npm user bins), `ASTROLABE_LSP_TIMEOUT=300`, and `ASTROLABE_LSP_PYTHON` when `pyright-langserver` is detected. CLI hosts (`claude-code`, `codex`, `opencode`, `codebuddy`, `grok`, `kimicode`) stay clean on fresh setup unless you already customized `env`/`environment`.
+- **Unattached (on-demand) mode & client-agnostic L1:** when a globally configured GUI host spawns Astrolabe from `/`, `$HOME`, or another non-git directory, Astrolabe automatically enters **unattached (on-demand) mode** instead of failing at startup — passing `index_root` on tool calls works out of the box (up to 3 resident repositories). Non-Claude-Code hosts receive a clean, client-agnostic `default` L1 (no `ToolSearch` instructions outside Claude Code), with MCP `initialize.clientInfo` auto-detection when `--context` is not set.
 
 **MCP tool short names** (what `tools/list` shows): `resolve_contx`, `search_code`, `find_symbol`, `find_refs`, `goto_def`, `get_diag`, `get_lang`. Legacy long names remain aliases on `tools/call`.
 
-- **Google Antigravity (CLI & App):** merges into `~/.gemini/config/mcp_config.json` (shared across Antigravity CLI, App, and IDE) with `timeoutSeconds: 300` and `tools.*.eager: true` (disable with `--no-always-load`). With `--scope=project`, writes `<project>/.agents/mcp_config.json` (pinned `cwd`) and `<project>/.agents/rules/astrolabe.md` (`trigger: always_on`; trust the workspace so repo MCP config loads). To allow tools without prompts, add `mcp(astrolabe/*)` in `/permissions` (CLI) or Settings > Permissions (App).
-- **Cursor (default `--scope=global`):** writes `~/.cursor/mcp.json` with the absolute native binary, `type: stdio`, and `env` containing `PATH`, `ASTROLABE_LSP_TIMEOUT=300`, plus `ASTROLABE_LSP_PYTHON` when `pyright-langserver` is found. Also runs `cursor-agent mcp enable astrolabe` in the current project directory as a best-effort step and removes a stale `astrolabe` entry from `mcp-disabled.json`. Cursor has no file-based global rules directory, so L1 guidance comes from the MCP instructions. Existing other `mcpServers` entries are preserved; re-running is idempotent.
+- **Google Antigravity (CLI & App):** merges into `~/.gemini/config/mcp_config.json` (shared across Antigravity CLI, App, and IDE) with `timeoutSeconds: 300`, GUI LSP `env` (`PATH`, `ASTROLABE_LSP_TIMEOUT=300`, plus detected `ASTROLABE_LSP_PYTHON`), and `tools.*.eager: true` (disable with `--no-always-load`). With `--scope=project`, writes `<project>/.agents/mcp_config.json` (pinned `cwd`) and `<project>/.agents/rules/astrolabe.md` (`trigger: always_on`; trust the workspace so repo MCP config loads). To allow tools without prompts, add `mcp(astrolabe/*)` in `/permissions` (CLI) or Settings > Permissions (App).
+- **Cursor (default `--scope=global`):** writes `~/.cursor/mcp.json` with the absolute native binary, `type: stdio`, and GUI LSP `env` (`PATH`, `ASTROLABE_LSP_TIMEOUT=300`, plus `ASTROLABE_LSP_PYTHON` when `pyright-langserver` is found). Also runs `cursor-agent mcp enable astrolabe` in the current project directory as a best-effort step and removes a stale `astrolabe` entry from `mcp-disabled.json`. Cursor has no file-based global rules directory, so L1 guidance comes from the MCP instructions. Existing other `mcpServers` entries and custom user `env` keys are preserved; re-running is idempotent.
 - **Cursor project scope (`--scope=project`):** writes the three-piece setup for the git root / `--project`: `<project>/.cursor/mcp.json` (absolute binary, `cwd` = project root, same `env`), `<project>/.cursor/rules/astrolabe.mdc` (`alwaysApply: true`, generated from the same L1 source as the MCP instructions), and approves that directory with `cursor-agent mcp enable astrolabe`.
-- **OpenCode:** merges into `~/.config/opencode/opencode.jsonc` (or `.json` / older `config.json`, or `~/.opencode/…` if that is what exists). Auto-detects V1 (`mcp.<name>` + `enabled`), V2 (`mcp.servers`), or Claude-like `mcpServers`. JSONC comments are preserved when the parent object already exists.
+- **OpenCode:** merges into `~/.config/opencode/opencode.jsonc` (or `.json` / older `config.json`, or `~/.opencode/…` if that is what exists). Auto-detects V1 (`mcp.<name>` + `enabled`), V2 (`mcp.servers`), or Claude-like `mcpServers`. JSONC comments and user `environment` / `env` customizations are preserved.
 - **DeepSeek Harness:** DSH MCP servers are per-repo in the UI — `setup` does not write them, and removes any legacy `astrolabe-dsh-guard` entries from `~/.dsh/cordis.patch.yml` without touching `orca-managed-dsh-hooks`.
 - **Codebuddy:** MCP into `~/.codebuddy/.mcp.json` (or existing `mcp.json` / `~/.codebuddy.json`).
-- **Grok Build:** MCP into `~/.grok/config.toml` as `[mcp_servers.astrolabe]` (Codex-shaped).
+- **Grok Build:** MCP into `~/.grok/config.toml` as `[mcp_servers.astrolabe]` (Codex-shaped; preserves inline `env`, timeouts, comments, and `[mcp_servers.astrolabe.env]`).
 - **Kimi Code:** MCP into `~/.kimi-code/mcp.json`.
-- **ZCode:** MCP into `~/.zcode/cli/config.json` → `mcp.servers.astrolabe`.
+- **ZCode:** MCP into `~/.zcode/cli/config.json` → `mcp.servers.astrolabe` (with shared GUI LSP `env`).
 
 Cargo-only installs: `astrolabe setup` re-execs the same flow via `npx` when Node is available.
 
@@ -177,8 +183,21 @@ args = [".", "--context=codex"]
 ### Windsurf / Cline / Roo Code / Continue
 
 ```json
-{ "mcpServers": { "astrolabe": { "command": "astrolabe", "args": ["."] } } }
+{
+  "mcpServers": {
+    "astrolabe": {
+      "command": "astrolabe",
+      "args": ["."],
+      "env": {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "ASTROLABE_LSP_TIMEOUT": "300"
+      }
+    }
+  }
+}
 ```
+
+`astrolabe setup` populates `env` automatically (enriched `PATH`, `ASTROLABE_LSP_TIMEOUT=300`, and `ASTROLABE_LSP_PYTHON` when `pyright-langserver` is found) and merges losslessly with any existing keys on re-run. If the IDE starts the server from `/` or a non-git folder, Astrolabe enters unattached (on-demand) mode and serves calls with `index_root` out of the box.
 
 ### Antigravity / Codebuddy / Grok Build / Kimi Code / ZCode / OpenCode
 

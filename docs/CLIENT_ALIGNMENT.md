@@ -29,6 +29,9 @@
 | `kimicode` 客户端对齐 | **MCP 已支持** | context 走 `default` 温和级；[已移除 / 历史归档] 原 hook 枚举/CC 同构 deny 输出已移除 |
 | `zcode` 客户端对齐 | **MCP 已支持** | context 走 `default` 温和级；[已移除 / 历史归档] 原 hook 枚举/CC 同构 deny 输出已移除 |
 | `opencode` 客户端对齐 | **MCP 已支持** | context 走 `default` 温和级；[已移除 / 历史归档] 原 hook 枚举/TS 插件桥接拦截已移除 |
+| Unattached（按需 `index_root`）模式 | **已落地** | `main.rs` / `server.rs` / `instructions.rs`（GUI 宿主从 `/`、`$HOME` 或非 git 目录启动自动进入按需模式，免启动报错） |
+| Client-agnostic `default` L1 + `initialize.clientInfo` 自动识别 | **已落地** | `default` L1 不含 Claude Code 专属 `ToolSearch` 提示；未显式指定 `--context` 时结合 `initialize.clientInfo` 自动匹配宿主 |
+| `astrolabe setup` 无损重跑与 GUI 共享 LSP 环境 | **已落地** | `npm/packages/astrolabe/lib/setup/{merge-entry,lsp-env,clients}.js`（13 个可写客户端无损合并；7 个 GUI 宿主共享 LSP `env` 探测） |
 
 ## 1. context 列表 + `structured_tool_output`
 
@@ -56,11 +59,11 @@ Astrolabe（`root.rs`，主标记为 `.astrolabe/project.yml`，`.serena/project
   1. 向上找最近的 `.git` → 仓库根（仓库内更近的项目文件不会拆分仓库）；
   2. 否则看 cwd 的直接子目录：恰好 1 个含 `.git` → 该子仓；≥2 个 → 多项目调度（cwd 有项目文件也一样）；
   3. 否则向上找最近的 `.astrolabe/project.yml` 或 `.serena/project.yml`（同一目录两者都有即同一根；该目录自身装着子仓时不采纳）；只有空的 `.astrolabe/` / `.serena/` 不算；
-  4. 否则拒绝启动（NotGit；文件数超限为 TooLarge），`ASTROLABE_ALLOW_NON_GIT_ROOT=1` 时按 cwd 索引。
+  4. 否则在**非 TTY 的 MCP stdio 启动**下进入 **unattached（按需）模式**（`NotGit` / `TooLarge` 场景，如 GUI 宿主从 `/`、`$HOME` 或非 git 目录启动）：服务端正常启动并暴露全部 7 个工具，调用时传入 `index_root` 即可动态按需索引（最多常驻 3 仓）；交互式终端 TTY 启动仍会拒绝 `NotGit` / `TooLarge` 并以退出码 `2` 退出，显式传不存在路径或非法参数也同样失败。设置 `ASTROLABE_ALLOW_NON_GIT_ROOT=1` 时仍按 cwd 直接索引。
   - 祖先目录（用户主目录或文件数超限）上的标记会被忽略并 warn。
-- 显式路径 → 只 canonicalize，**不**向上走（≈ Serena `--project`）；不可索引时改服务子仓，没有子仓则拒绝启动。
+- 显式路径 → 只 canonicalize，**不**向上走（≈ Serena `--project`）；不可索引时改服务子仓，没有子仓则在非 TTY MCP stdio 下进入 unattached 模式（交互式 TTY 以退出码 `2` 拒绝，路径不存在时拒绝启动）。
 - 工具调用的 `index_root` 与多项目父目录用同一判定（`is_indexable_root`）：不可索引的 `index_root` 直接报错并列出子仓；父目录休眠。
-- **差异**：Serena 就近获胜，`.serena/project.yml` 可压过祖先 `.git`；Astrolabe git 优先。无标记时 Serena 保持 inactive；Astrolabe 走子仓探测，仍无则拒绝启动。
+- **差异**：Serena 就近获胜，`.serena/project.yml` 可压过祖先 `.git`；Astrolabe git 优先。无标记时 Serena 保持 inactive；Astrolabe 走子仓探测，仍无则自动进入 unattached（按需 `index_root`）模式。
 
 ## 3. `openai_tool_compatible` / Codex 怪癖
 
@@ -198,6 +201,19 @@ listed_tools:
     - 工具分类：识别宿主传入的 tool 名称及 shell 命令；
     - 输出格式：输出扁平 `{"decision":"deny","reason":...}` 决策格式；
     - 接线方式：宿主无原生 hooks 命令体系，原在 `.opencode/plugins/astrolabe-guard.ts` 中编写 TS 插件挂载 `tool.execute.before` 钩子，通过 `Bun.spawnSync` 调用 `astrolabe hooks remind --client=opencode`，遇到 `decision === "deny"` 时抛出 `Error(reason)` 实现拦截。
+
+## 10. 全局化加固：Unattached 模式、Client-Agnostic L1 与无损 Setup
+
+- **Unattached（按需）模式**：桌面 IDE / GUI 宿主（如 Cursor、Antigravity、Windsurf、Cline、Roo、Continue、ZCode）在全局配置下常以 `/`、`$HOME` 或非 git 目录作为进程 cwd 以非 TTY MCP stdio 启动服务端。Astrolabe 遇到 `NotGit` / `TooLarge` 启动目录时不再报错退出（交互式终端 TTY 仍以退出码 `2` 拒绝），而是自动进入 **unattached (on-demand) mode**：跳过启动目录索引与 `go_layout_hint`，在 `instructions` 与 `tools/list` 中提示传入 `index_root`（绝对路径指向 git 仓库或含 `.astrolabe/project.yml` 的目录），按需加载并常驻最多 3 个仓库。
+- **干净的客户端无关 `default` L1 与 `initialize.clientInfo` 自动识别**：
+  - `default` L1 面向通用客户端，不再夹带仅属于 Claude Code 的 `ToolSearch` 延迟加载引导（`ToolSearch` 提示仅在 `claude-code` 上下文输出）。
+  - 当启动参数未显式指定 `--context`（或 `ASTROLABE_CONTEXT`）时，服务端在 MCP `initialize` 阶段根据 `initialize.clientInfo` 自动识别宿主客户端（如 Claude Code、Cursor、Codex 等），统一驱动 **L1 instructions、`excluded_tools`、`anthropic/alwaysLoad`、OpenAI schema sanitize 以及 `structured_tool_output`**（并同步透传至 shared-index follower）。
+- **`astrolabe setup` 无损重跑（全 13 个可写客户端）**：
+  - JSON / JSONC / ZCode 合并统一通过 `merge-entry.js::mergeServerEntry`：重跑时合并 `env`（OpenCode V1/V2 为 `environment`）且**已有用户 env 键始终优先**、不被删除（并自动折叠 Windows `Path`/`PATH` 大小写冲突、防止空 `PATH` 覆盖非空 `PATH`）；保留布尔 `disabled`、OpenCode V1 用户的布尔 `enabled`（如 `enabled: false`）、用户固定的 `cwd`（全局模式未覆盖 `cwd` 时）、超时设置（`timeoutSeconds` / `timeout`）以及所有非 Astrolabe 托管的用户自定义顶层键（如 `autoApprove`、`startupTimeoutSec` 等）。
+  - Codex / Grok TOML 合并统一通过 `merge-entry.js::findTomlSection` + `mergeTomlSection`：仅更新 `[mcp_servers.astrolabe]` 内的 `command` 与 `args`（兼容 UTF-8 BOM、缩进表头、表头注释与多行字符串），完整保留该段内的注释、内联 `env = { ... }`、`startup_timeout_sec`、`tool_timeout_sec` 等自定义键，以及 `[mcp_servers.astrolabe.env]` 子表。
+- **GUI 宿主共享 LSP 环境探测（7 个 GUI 宿主）**：
+  - `CLIENTS` 显式标注 `guiHost`：`cursor`、`antigravity`、`windsurf`、`cline`、`roo`、`continue`、`zcode` 为 `true`；`claude-code`、`codex`、`opencode`、`codebuddy`、`grok`、`kimicode`、`deepseek-harness` 为 `false`。
+  - 7 个 GUI 宿主共享 `lsp-env.js`：注入去重补全后的 GUI 安全 `PATH`（补充已存在的常见开发工具目录如 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.cargo/bin`、`~/.local/bin`、`~/go/bin`、`miniconda3/bin`、`anaconda3/bin`、`~/.npm-global/bin`）、`ASTROLABE_LSP_TIMEOUT=300`，以及探测到 `pyright-langserver` 时的 `ASTROLABE_LSP_PYTHON`；CLI 宿主默认保持干净，仅在已有用户 `env`/`environment` 时无损保留。
 
 ## 参考路径
 

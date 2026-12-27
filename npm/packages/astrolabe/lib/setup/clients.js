@@ -12,6 +12,13 @@ const kimicodeMod = require('./kimicode');
 const zcodeMod = require('./zcode');
 const cursorMod = require('./cursor');
 const antigravityMod = require('./antigravity');
+const lspEnvMod = require('./lsp-env');
+const {
+  mergeServerEntry,
+  mergeTomlSection,
+  findTomlSection,
+  findTomlSectionEnd,
+} = require('./merge-entry');
 const { expandHome, readEnvDir } = cursorMod;
 const PACKAGE_NAME = '@zlnap/astrolabe';
 const SERVER_NAME = 'astrolabe';
@@ -110,13 +117,27 @@ function resolveLaunch({ context, native, commandOverride }) {
   return { command: 'npx', args };
 }
 
-function jsonServerEntry(launch, { typed = false } = {}) {
+function resolveGuiLspEnv({ env = process.env, home = os.homedir(), pyrightPath = undefined } = {}) {
+  const resolvedPyright =
+    pyrightPath === undefined
+      ? lspEnvMod.detectPyright(env, { whichFn: which, home })
+      : pyrightPath;
+  return lspEnvMod.buildGuiLspEnv(env, {
+    pyrightPath: resolvedPyright,
+    home,
+  });
+}
+
+function jsonServerEntry(launch, { typed = false, env = null } = {}) {
   const entry = { command: launch.command, args: launch.args };
   if (typed) entry.type = 'stdio';
+  if (env && typeof env === 'object' && !Array.isArray(env) && Object.keys(env).length > 0) {
+    entry.env = { ...env };
+  }
   return entry;
 }
 
-function mergeJsonMcpFile(filePath, entry, { create = true } = {}) {
+function mergeJsonMcpFile(filePath, entry, { create = true, mergeOptions } = {}) {
   let doc = {};
   let created = false;
   if (exists(filePath)) {
@@ -134,8 +155,10 @@ function mergeJsonMcpFile(filePath, entry, { create = true } = {}) {
     doc.mcpServers = {};
   }
   const had = Object.prototype.hasOwnProperty.call(doc.mcpServers, SERVER_NAME);
-  doc.mcpServers[SERVER_NAME] = entry;
-  return { doc, created, replaced: had, filePath };
+  const existing = had ? doc.mcpServers[SERVER_NAME] : null;
+  const merged = mergeServerEntry(existing, entry, mergeOptions);
+  doc.mcpServers[SERVER_NAME] = merged;
+  return { doc, entry: merged, created, replaced: had, filePath };
 }
 
 function mergeClaudeJson(filePath, entry) {
@@ -144,43 +167,46 @@ function mergeClaudeJson(filePath, entry) {
 }
 
 /**
- * Append or replace [mcp_servers.astrolabe] in Codex config.toml without a
- * TOML dependency. Preserves the rest of the file byte-for-byte aside from
- * the astrolabe table.
+ * Append or replace [mcp_servers.astrolabe] in Codex / Grok config.toml
+ * without a TOML dependency. Updates command/args while preserving comments,
+ * inline env, timeout keys, custom keys inside [mcp_servers.astrolabe], and
+ * any [mcp_servers.astrolabe.env] sub-table untouched.
  */
 function mergeCodexToml(filePath, launch) {
-  const block = [
-    `[mcp_servers.${SERVER_NAME}]`,
+  const managedLines = [
     `command = ${tomlString(launch.command)}`,
     `args = ${tomlStringArray(launch.args)}`,
+  ];
+  const freshBlock = [
+    `[mcp_servers.${SERVER_NAME}]`,
+    ...managedLines,
     '',
   ].join('\n');
 
   let created = false;
   let text = '';
   if (exists(filePath)) {
-    text = fs.readFileSync(filePath, 'utf8');
+    text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
   } else {
     created = true;
     text = '';
   }
 
-  const headerRe = /^\[mcp_servers\.astrolabe\]\s*$/m;
-  const match = headerRe.exec(text);
+  const found = findTomlSection(text, `mcp_servers.${SERVER_NAME}`);
   let next;
   let replaced = false;
-  if (match) {
+  if (found) {
     replaced = true;
-    const start = match.index;
-    const after = text.slice(start + match[0].length);
-    const nextHeader = after.search(/^\[/m);
-    const end = nextHeader === -1 ? text.length : start + match[0].length + nextHeader;
-    const before = text.slice(0, start).replace(/\s*$/, '\n\n');
-    const rest = text.slice(end).replace(/^\s*/, '');
+    const existingBody = text.slice(found.bodyStart, found.sectionEnd);
+    const mergedBody = mergeTomlSection(existingBody, managedLines);
+    const block = `${found.headerLine}\n${mergedBody}\n`;
+    const beforeRaw = text.slice(0, found.headerStart).replace(/\s*$/, '');
+    const before = beforeRaw ? `${beforeRaw}\n\n` : '';
+    const rest = text.slice(found.sectionEnd).replace(/^\s*/, '');
     next = `${before}${block}${rest ? `\n${rest}` : ''}`;
   } else {
     const trimmed = text.replace(/\s*$/, '');
-    next = trimmed ? `${trimmed}\n\n${block}` : block;
+    next = trimmed ? `${trimmed}\n\n${freshBlock}` : freshBlock;
   }
   return { text: next, created, replaced, filePath };
 }
@@ -588,6 +614,7 @@ function rooSettingsPath(
  * @property {string} id
  * @property {string} label
  * @property {string|null} context
+ * @property {boolean} guiHost
  * @property {(home: string, env?: NodeJS.ProcessEnv) => { detected: boolean, evidence: string[] }} detect
  * @property {(ctx: object) => object} plan
  */
@@ -598,6 +625,7 @@ const CLIENTS = [
     id: 'claude-code',
     label: 'Claude Code',
     context: 'claude-code',
+    guiHost: false,
     detect(home, env = process.env) {
       const evidence = [];
       const customDir = claudeCodeMod.resolveClaudeConfigDir(home, env);
@@ -650,7 +678,7 @@ const CLIENTS = [
           apply() {
             const result = mergeClaudeJson(filePath, entry);
             if (result.skipped) return result;
-            return { ...result, entry, write: () => writeJsonAtomic(filePath, result.doc) };
+            return { ...result, write: () => writeJsonAtomic(filePath, result.doc) };
           },
         });
       }
@@ -716,7 +744,7 @@ const CLIENTS = [
           const primary = nonSkipped[0] || results[0];
           return {
             ...primary,
-            entry: removeHooks ? undefined : entry,
+            entry: removeHooks ? undefined : primary.entry || entry,
             results,
             warnings,
             write: () => {
@@ -733,6 +761,7 @@ const CLIENTS = [
     id: 'cursor',
     label: 'Cursor',
     context: 'cursor',
+    guiHost: true,
     detect(home, env = process.env) {
       const evidence = [];
       const cursorDir = cursorMod.resolveCursorConfigDir(home, env);
@@ -751,7 +780,7 @@ const CLIENTS = [
       cursorBinPath = null,
       binPath: hookBinOverride = null,
       env = process.env,
-      pyrightPath = null,
+      pyrightPath = undefined,
       detected = true,
       scope = 'global',
       explicitProject = false,
@@ -876,18 +905,26 @@ const CLIENTS = [
         };
       }
       const rulesPath = path.join(root, '.cursor', 'rules', 'astrolabe.mdc');
+      const resolvedPyright =
+        pyrightPath === undefined
+          ? lspEnvMod.detectPyright(env, { whichFn: which, home })
+          : pyrightPath;
       const projectEntry = cursorMod.cursorServerEntry({
         binPath,
         projectRoot: root,
         env,
-        pyrightPath,
+        pyrightPath: resolvedPyright,
         includeCwd: true,
+        home,
+        enrichPath: true,
       });
       const globalEntry = cursorMod.cursorServerEntry({
         binPath,
         env,
-        pyrightPath,
+        pyrightPath: resolvedPyright,
         includeCwd: false,
+        home,
+        enrichPath: true,
       });
       const steps = [];
       if (projectScope) {
@@ -899,7 +936,6 @@ const CLIENTS = [
             const result = mergeJsonMcpFile(projectMcpPath, projectEntry, { create: true });
             return {
               ...result,
-              entry: projectEntry,
               write: () => writeJsonAtomic(projectMcpPath, result.doc),
             };
           },
@@ -927,7 +963,6 @@ const CLIENTS = [
             const result = mergeJsonMcpFile(globalMcpPath, globalEntry, { create: true });
             return {
               ...result,
-              entry: globalEntry,
               write: () => writeJsonAtomic(globalMcpPath, result.doc),
             };
           },
@@ -972,7 +1007,7 @@ const CLIENTS = [
           const primary = results.find((r) => !r.skipped) || results[0];
           return {
             ...primary,
-            entry: primaryEntry,
+            entry: primary.entry || primaryEntry,
             results,
             write: () => {
               for (const r of results) {
@@ -988,6 +1023,7 @@ const CLIENTS = [
     id: 'codex',
     label: 'Codex',
     context: 'codex',
+    guiHost: false,
     detect(home, env = process.env) {
       const evidence = [];
       const dir = resolveCodexDir(home, env);
@@ -1025,6 +1061,7 @@ const CLIENTS = [
     id: 'windsurf',
     label: 'Windsurf',
     context: null,
+    guiHost: true,
     detect(home, env = process.env) {
       const evidence = [];
       const dir = resolveWindsurfDir(home, env);
@@ -1038,7 +1075,7 @@ const CLIENTS = [
       }
       return { detected: evidence.length > 0, evidence };
     },
-    plan({ home, launch, removeHooks = false, env = process.env, configDir = null, mcpConfigPath = null, hooksConfigPaths = null }) {
+    plan({ home, launch, removeHooks = false, env = process.env, pyrightPath = undefined, configDir = null, mcpConfigPath = null, hooksConfigPaths = null }) {
       assertNoHooksConfigOverride('windsurf', hooksConfigPaths);
       const explicitMcp = expandHome(mcpConfigPath, home);
       const filePath =
@@ -1053,7 +1090,9 @@ const CLIENTS = [
           },
         };
       }
-      const entry = jsonServerEntry(launch);
+      const entry = jsonServerEntry(launch, {
+        env: resolveGuiLspEnv({ env, home, pyrightPath }),
+      });
       return {
         kind: 'json-mcp',
         filePath,
@@ -1070,6 +1109,7 @@ const CLIENTS = [
     id: 'cline',
     label: 'Cline (VS Code)',
     context: null,
+    guiHost: true,
     detect(home, env = process.env) {
       const evidence = [];
       const settings = clineSettingsPath(home, env);
@@ -1077,7 +1117,7 @@ const CLIENTS = [
       else if (exists(path.dirname(settings))) evidence.push(path.dirname(settings));
       return { detected: evidence.length > 0, evidence };
     },
-    plan({ home, launch, removeHooks = false, env = process.env, configDir = null, mcpConfigPath = null, hooksConfigPaths = null }) {
+    plan({ home, launch, removeHooks = false, env = process.env, pyrightPath = undefined, configDir = null, mcpConfigPath = null, hooksConfigPaths = null }) {
       assertNoHooksConfigOverride('cline', hooksConfigPaths);
       const explicitConfigDir = expandHome(configDir, home);
       const explicitMcp = expandHome(mcpConfigPath, home);
@@ -1092,7 +1132,9 @@ const CLIENTS = [
           },
         };
       }
-      const entry = jsonServerEntry(launch);
+      const entry = jsonServerEntry(launch, {
+        env: resolveGuiLspEnv({ env, home, pyrightPath }),
+      });
       return {
         kind: 'json-mcp',
         filePath,
@@ -1115,6 +1157,7 @@ const CLIENTS = [
     id: 'roo',
     label: 'Roo Code (VS Code)',
     context: null,
+    guiHost: true,
     detect(home, env = process.env) {
       const evidence = [];
       const settings = rooSettingsPath(home, env);
@@ -1122,7 +1165,7 @@ const CLIENTS = [
       else if (exists(path.dirname(settings))) evidence.push(path.dirname(settings));
       return { detected: evidence.length > 0, evidence };
     },
-    plan({ home, launch, removeHooks = false, env = process.env, configDir = null, mcpConfigPath = null, hooksConfigPaths = null }) {
+    plan({ home, launch, removeHooks = false, env = process.env, pyrightPath = undefined, configDir = null, mcpConfigPath = null, hooksConfigPaths = null }) {
       assertNoHooksConfigOverride('roo', hooksConfigPaths);
       const explicitConfigDir = expandHome(configDir, home);
       const explicitMcp = expandHome(mcpConfigPath, home);
@@ -1137,7 +1180,9 @@ const CLIENTS = [
           },
         };
       }
-      const entry = jsonServerEntry(launch);
+      const entry = jsonServerEntry(launch, {
+        env: resolveGuiLspEnv({ env, home, pyrightPath }),
+      });
       return {
         kind: 'json-mcp',
         filePath,
@@ -1159,6 +1204,7 @@ const CLIENTS = [
     id: 'continue',
     label: 'Continue',
     context: null,
+    guiHost: true,
     detect(home, env = process.env) {
       const evidence = [];
       const dir = resolveContinueDir(home, env);
@@ -1166,7 +1212,7 @@ const CLIENTS = [
       if (exists(dir)) evidence.push(hasCustom ? dir : '~/.continue/');
       return { detected: evidence.length > 0, evidence };
     },
-    plan({ home, launch, removeHooks = false, env = process.env, configDir = null, mcpConfigPath = null, hooksConfigPaths = null }) {
+    plan({ home, launch, removeHooks = false, env = process.env, pyrightPath = undefined, configDir = null, mcpConfigPath = null, hooksConfigPaths = null }) {
       assertNoHooksConfigOverride('continue', hooksConfigPaths);
       // Continue's primary config is YAML; MCP servers for the IDE extension
       // commonly live in ~/.continue/mcpServers/astrolabe.yaml or mcp.json.
@@ -1186,7 +1232,9 @@ const CLIENTS = [
           },
         };
       }
-      const entry = jsonServerEntry(launch);
+      const entry = jsonServerEntry(launch, {
+        env: resolveGuiLspEnv({ env, home, pyrightPath }),
+      });
       return {
         kind: 'json-mcp',
         filePath,
@@ -1206,6 +1254,7 @@ const CLIENTS = [
     label: 'OpenCode',
     aliases: [],
     context: null,
+    guiHost: false,
     detect(home, env = process.env) {
       return opencodeMod.detectOpenCode(home, env, { whichFn: which, existsFn: exists });
     },
@@ -1322,6 +1371,7 @@ const CLIENTS = [
     label: 'DeepSeek Harness (DSH)',
     aliases: ['dsh', 'dev-studio-cli'],
     context: null,
+    guiHost: false,
     detect(home, env = process.env) {
       return dshMod.detectDsh(home, env, { existsFn: exists });
     },
@@ -1403,6 +1453,7 @@ const CLIENTS = [
     label: 'Codebuddy',
     aliases: [],
     context: null,
+    guiHost: false,
     detect(home, env = process.env) {
       return codebuddyMod.detectCodebuddy(home, env, { whichFn: which, existsFn: exists });
     },
@@ -1512,6 +1563,7 @@ const CLIENTS = [
     label: 'Grok Build',
     aliases: ['grokbuild', 'grok-build'],
     context: null,
+    guiHost: false,
     detect(home, env = process.env) {
       return grokMod.detectGrok(home, env, { whichFn: which, existsFn: exists });
     },
@@ -1630,6 +1682,7 @@ const CLIENTS = [
     label: 'Kimi Code',
     aliases: ['kimi-code', 'kimi_code', 'kimi'],
     context: null,
+    guiHost: false,
     detect(home, env = process.env) {
       return kimicodeMod.detectKimiCode(home, env, { whichFn: which, existsFn: exists });
     },
@@ -1724,6 +1777,7 @@ const CLIENTS = [
     label: 'ZCode',
     aliases: ['z-code', 'zai'],
     context: null,
+    guiHost: true,
     detect(home, env = process.env) {
       return zcodeMod.detectZCode(home, env, { whichFn: which, existsFn: exists });
     },
@@ -1733,6 +1787,7 @@ const CLIENTS = [
       removeHooks = false,
       binPath = null,
       env = process.env,
+      pyrightPath = undefined,
       configDir = null,
       mcpConfigPath = null,
       hooksConfigPaths = null,
@@ -1746,6 +1801,9 @@ const CLIENTS = [
           readEnvDir(env, ['ZCODE_CONFIG_DIR', 'ZCODE_HOME'], home),
       );
       const hookBinPath = resolveHookBinPath({ binPath, launch, env });
+      const serverEnv = removeHooks
+        ? null
+        : resolveGuiLspEnv({ env, home, pyrightPath });
 
       const stepSpecs = [];
       if (removeHooks) {
@@ -1791,6 +1849,7 @@ const CLIENTS = [
             writeMcp: spec.writeMcp,
             existsFn: exists,
             binPath: hookBinPath,
+            serverEnv: spec.writeMcp ? serverEnv : null,
           });
           if (result.skipped) return result;
           return { ...result, write: () => writeJsonAtomic(spec.filePath, result.doc) };
@@ -1836,6 +1895,7 @@ const CLIENTS = [
     label: 'Google Antigravity (CLI & App)',
     aliases: ['agy', 'antigravity-cli', 'antigravity-app', 'antigravity-ide'],
     context: null,
+    guiHost: true,
     detect(home, env = process.env) {
       return antigravityMod.detectAntigravity(home, env, {
         whichFn: which,
@@ -1850,6 +1910,7 @@ const CLIENTS = [
       scope = 'global',
       removeHooks = false,
       env = process.env,
+      pyrightPath = undefined,
       configDir = null,
       mcpConfigPath = null,
       hooksConfigPaths = null,
@@ -1881,6 +1942,7 @@ const CLIENTS = [
         alwaysLoad,
         cwd: projectScope ? resolvedProjectRoot : null,
         toolNames: CATALOG_TOOL_NAMES,
+        env: resolveGuiLspEnv({ env, home, pyrightPath }),
       });
       const warnings = [];
       const legacyPath = antigravityMod.hasLegacyAntigravityEntry(home, { existsFn: exists });
@@ -1898,7 +1960,6 @@ const CLIENTS = [
             const result = mergeJsonMcpFile(filePath, entry, { create: true });
             return {
               ...result,
-              entry,
               ...(warnings.length ? { warnings } : {}),
               write: () => writeJsonAtomic(filePath, result.doc),
             };
@@ -1978,9 +2039,16 @@ module.exports = {
   exists,
   resolveLaunch,
   jsonServerEntry,
+  mergeServerEntry,
+  findTomlSection,
+  mergeTomlSection,
   mergeJsonMcpFile,
   mergeCodexToml,
   mergeCursorPermissions,
+  DEFAULT_LSP_TIMEOUT: lspEnvMod.DEFAULT_LSP_TIMEOUT,
+  pyrightCandidateDirs: lspEnvMod.pyrightCandidateDirs,
+  commonDevPathDirs: lspEnvMod.commonDevPathDirs,
+  buildGuiLspEnv: lspEnvMod.buildGuiLspEnv,
   backupFile,
   writeJsonAtomic,
   writeTextAtomic,

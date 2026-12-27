@@ -7,6 +7,7 @@ const {
   readEnvDir,
   isAstrolabeHookCommand,
 } = require('./cursor');
+const { mergeServerEntry } = require('./merge-entry');
 
 function resolveZcodeConfigDir(home, env = process.env, configDir = null) {
   const explicit = expandHome(configDir, home);
@@ -59,12 +60,16 @@ function resolveZcodeConfigPath(home, existsFn, env = process.env, configDir = n
   return configJson;
 }
 
-function zcodeServerEntry(launch) {
-  return {
+function zcodeServerEntry(launch, { env = null } = {}) {
+  const entry = {
     type: 'stdio',
     command: launch.command,
     args: launch.args,
   };
+  if (env && typeof env === 'object' && !Array.isArray(env) && Object.keys(env).length > 0) {
+    entry.env = { ...env };
+  }
+  return entry;
 }
 
 /**
@@ -80,6 +85,7 @@ function mergeZcodeConfigFile(
     existsFn = fs.existsSync,
     binPath = null,
     platform = process.platform,
+    serverEnv = null,
   } = {},
 ) {
   let created = false;
@@ -105,7 +111,9 @@ function mergeZcodeConfigFile(
       doc.mcp.servers = {};
     }
     hadServer = Object.prototype.hasOwnProperty.call(doc.mcp.servers, 'astrolabe');
-    doc.mcp.servers.astrolabe = zcodeServerEntry(launch);
+    const existing = hadServer ? doc.mcp.servers.astrolabe : null;
+    const nextEntry = zcodeServerEntry(launch, { env: serverEnv });
+    doc.mcp.servers.astrolabe = mergeServerEntry(existing, nextEntry);
   }
 
   let hooksRemoved = false;
