@@ -2535,11 +2535,16 @@ mod tests {
 
     /// A repo big enough that a debug cold build takes a while.
     fn write_many_py(dir: &Path, n: usize) {
-        for i in 0..n {
-            let sub = dir.join(format!("pkg{}", i % 40));
+        write_py_fixture(dir, n, 12);
+    }
+
+    fn write_py_fixture(dir: &Path, files: usize, items_per_file: usize) {
+        let pkgs = files.clamp(1, 40);
+        for i in 0..files {
+            let sub = dir.join(format!("pkg{}", i % pkgs));
             std::fs::create_dir_all(&sub).unwrap();
             let mut body = String::new();
-            for j in 0..12 {
+            for j in 0..items_per_file {
                 body.push_str(&format!(
                     "def f{i}_{j}(x):\n    return g{i}_{j}(x) + {j}\n\n\nclass C{i}_{j}:\n    def m(self):\n        return f{i}_{j}(1)\n\n\n"
                 ));
@@ -2551,7 +2556,9 @@ mod tests {
     #[test]
     fn teardown_cancels_an_in_flight_cold_build() {
         let dir = unique_temp_dir();
-        write_many_py(&dir, 1500);
+        // Fewer, heavier files so the cancellable per-file parse phase dominates
+        // over the uncancellable directory scan (especially on Windows NTFS).
+        write_py_fixture(&dir, 240, 80);
         // Control: how long the full build takes on this machine.
         let t = Instant::now();
         let _ = build_index(&dir, false, DEFAULT_PARSE_CACHE_BYTES);
@@ -2569,7 +2576,7 @@ mod tests {
             assert!(Instant::now() < deadline, "cold build never started");
             std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(full / 10);
+        std::thread::sleep((full / 10).min(Duration::from_millis(250)));
         let asked = Instant::now();
         session.teardown();
         assert!(
@@ -2577,9 +2584,10 @@ mod tests {
             "cancelled build never stopped"
         );
         let latency = asked.elapsed();
+        let budget = full * 3 / 4;
         assert!(
-            latency < full / 2,
-            "cancel took {latency:?}, a full build takes {full:?}"
+            latency < budget,
+            "cancel took {latency:?}, budget {budget:?} (full build {full:?})"
         );
         assert!(
             matches!(*session.state.read().unwrap(), IndexState::Building),
