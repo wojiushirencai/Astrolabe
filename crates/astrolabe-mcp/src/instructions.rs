@@ -17,6 +17,8 @@ const SINGLE_REPO_INDEX_RULE: &str =
     "- The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.";
 const MULTI_PROJECT_INDEX_RULE: &str =
     "- Single-child results report index_root as that child repo; cross-child search_code reports index_root as the workspace parent with <sub-repo>/<rel> paths. Pass index_root only for a git repo outside this workspace (never pass the multi-project parent directory).";
+const UNATTACHED_INDEX_RULE: &str =
+    "- No default index_root is active; pass index_root (absolute path to a git repository or directory with .astrolabe/project.yml) on every tool call. Up to 3 repositories stay resident at once.";
 
 /// Shared Cursor L1 guidance. `astrolabe setup --scope=project` renders the
 /// same file into the project's `.cursor/rules/astrolabe.mdc`, so the MCP
@@ -75,23 +77,13 @@ pub fn connection_instructions(context_name: &str, root: &Path) -> String {
     connection_instructions_for_workspace(context_name, root, &[])
 }
 
-/// Workspace-aware L1 `instructions`. When `children` is empty, single-repo
-/// output is byte-for-byte identical to [`connection_instructions`]; when
-/// non-empty (multi-project dispatcher mode), replaces the single-root header
-/// and `index_root` rule, inserts multi-project routing guidance, and skips
-/// `go_layout_hint`.
-pub fn connection_instructions_for_workspace(
-    context_name: &str,
-    root: &Path,
-    children: &[PathBuf],
-) -> String {
-    let root_disp = astrolabe_core::paths::display_path(root);
+fn base_connection_instructions(context_name: &str, root_disp: &str) -> String {
     // Cursor's built-in tools outrank MCP instructions, so Cursor gets the
     // shared L1 file (setup --scope=project renders it into .cursor/rules).
     // Every other context keeps the original text.
-    let mut text = if context_name == "cursor" {
+    if context_name == "cursor" {
         CURSOR_L1_TEMPLATE
-            .replace("{{INDEX_ROOT}}", &root_disp)
+            .replace("{{INDEX_ROOT}}", root_disp)
             .trim_end()
             .to_string()
     } else {
@@ -116,7 +108,52 @@ pub fn connection_instructions_for_workspace(
              - scoped comes from the import graph; syntactic from name matching.\n\
              - When a language server is missing, precise tools say so and suggest alternatives — do not install one yourself (see get_lang)."
         )
-    };
+    }
+}
+
+/// L1 `instructions` when the server starts in unattached (on-demand) mode
+/// because the startup directory was not directly indexable (`TooLarge` /
+/// `NotGit`). Never runs `go_layout_hint` on the unindexed startup directory
+/// and never reports a synthetic `index_root:` header.
+pub fn unattached_instructions(context_name: &str, startup_root: &Path, reason: &str) -> String {
+    let root_disp = astrolabe_core::paths::display_path(startup_root);
+    let base = base_connection_instructions(context_name, &root_disp);
+    let header = format!(
+        "Astrolabe is running in unattached (on-demand) mode because the startup directory {root_disp} was not indexed:\n\
+         {reason}\n\
+         Pass index_root (absolute path to a git repository or directory with .astrolabe/project.yml) on every tool call (all 7 tools are read-only — batch independent calls in parallel in one turn)."
+    );
+    let rest = base.split_once("\n\n").map(|(_, tail)| tail).unwrap_or("");
+    let updated_rest = rest.replace(SINGLE_REPO_INDEX_RULE, UNATTACHED_INDEX_RULE);
+    if updated_rest.is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{updated_rest}")
+    }
+}
+
+/// L1 `instructions` for hard startup failures (`StartupFailedServer`), such
+/// as invalid CLI flags or a nonexistent path. Never exposes `temp_dir()`.
+pub fn startup_failed_instructions(message: &str) -> String {
+    format!(
+        "Astrolabe failed to start; no index was built:\n\
+         {message}\n\
+         Fix the startup configuration (invalid flag or missing directory) and restart the MCP server."
+    )
+}
+
+/// Workspace-aware L1 `instructions`. When `children` is empty, single-repo
+/// output is byte-for-byte identical to [`connection_instructions`]; when
+/// non-empty (multi-project dispatcher mode), replaces the single-root header
+/// and `index_root` rule, inserts multi-project routing guidance, and skips
+/// `go_layout_hint`.
+pub fn connection_instructions_for_workspace(
+    context_name: &str,
+    root: &Path,
+    children: &[PathBuf],
+) -> String {
+    let root_disp = astrolabe_core::paths::display_path(root);
+    let mut text = base_connection_instructions(context_name, &root_disp);
     if !children.is_empty() {
         return apply_multi_project_l1(&text, &root_disp, children);
     }
@@ -1183,5 +1220,42 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unattached_instructions_omit_synthetic_index_root_and_go_hint() {
+        let d = tmp_repo(
+            "unattached-l1",
+            &[("svc/a/go.mod", "module example.com/a\n\ngo 1.22\n")],
+        );
+        let reason = "Astrolabe refused to index /: found more than 20000 files (limit 20000).";
+
+        for ctx in ["default", "claude-code", "cursor"] {
+            let l1 = unattached_instructions(ctx, &d, reason);
+            assert!(l1.contains("unattached (on-demand) mode"), "{ctx}: {l1}");
+            assert!(l1.contains(reason), "{ctx}: {l1}");
+            assert!(l1.contains("Pass index_root"), "{ctx}: {l1}");
+            assert!(l1.contains("No default index_root is active"), "{ctx}: {l1}");
+            assert!(!l1.contains("index_root: "), "{ctx}: {l1}");
+            assert!(
+                !l1.contains("module root at"),
+                "{ctx} unattached mode must skip go_layout_hint: {l1}"
+            );
+            assert!(
+                !l1.contains(SINGLE_REPO_INDEX_RULE),
+                "{ctx} must replace single-repo rule: {l1}"
+            );
+            assert!(l1.contains("Route by intent"), "{ctx}: {l1}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn startup_failed_instructions_explain_failure_without_index_root() {
+        let msg = "not a directory: /no/such/path";
+        let text = startup_failed_instructions(msg);
+        assert!(text.contains("failed to start"), "{text}");
+        assert!(text.contains(msg), "{text}");
+        assert!(!text.contains("index_root:"), "{text}");
     }
 }

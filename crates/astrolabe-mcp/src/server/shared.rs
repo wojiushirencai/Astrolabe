@@ -123,7 +123,7 @@ impl AstrolabeServer {
     /// [`Self::start_indexing`] for the stdio server.
     pub fn start_indexing_shared(&mut self) {
         #[cfg(any(unix, windows))]
-        if shared_index::enabled() && self.dispatch.is_none() {
+        if shared_index::enabled() && self.dispatch.is_none() && self.unattached_reason.is_none() {
             if let Some(sock) = shared_index::private_socket_path(&self.root) {
                 let hello = shared_index::Hello::new(&self.root, self.tools_hash(), &self.context);
                 let shared = shared_index::Shared::new(self.root.clone(), sock, hello);
@@ -140,7 +140,10 @@ impl AstrolabeServer {
 
     /// "indexing repository", except for a follower (it indexes nothing).
     fn log_indexing(&self) {
-        if self.dispatch.is_none() && !self.is_shared_follower() {
+        if self.dispatch.is_none()
+            && self.unattached_reason.is_none()
+            && !self.is_shared_follower()
+        {
             tracing::info!(
                 root = %self.root.display(),
                 context = %self.context.name,

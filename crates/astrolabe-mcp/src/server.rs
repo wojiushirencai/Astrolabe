@@ -2287,6 +2287,9 @@ pub struct AstrolabeServer {
     recent_symbols: Arc<crate::recent_symbol::RecentSymbols>,
     /// Whether `list_tools` injects `_meta["anthropic/alwaysLoad"]: true`.
     always_load: bool,
+    /// Reason the startup root was left unindexed (on-demand mode: every call
+    /// must supply an explicit `index_root`).
+    unattached_reason: Option<String>,
     /// Optional per-instance override for `ASTROLABE_BUILD_WAIT_MS` (tests).
     build_wait_budget: Option<std::time::Duration>,
 }
@@ -2314,7 +2317,44 @@ impl AstrolabeServer {
         budget_bytes: u64,
         context: ClientContext,
     ) -> Self {
-        Self::assemble(root, budget_bytes, context, McpKnobs::from_env(), None)
+        Self::assemble(root, budget_bytes, context, McpKnobs::from_env(), None, None)
+    }
+
+    /// Unattached (on-demand) mode: the startup directory was not directly
+    /// indexable (`TooLarge` / `NotGit`), so it stays dormant and never runs
+    /// indexing or `shared_index`. Calls supplying a valid `index_root`
+    /// activate repositories lazily through `dynamic_roots`.
+    pub fn with_unattached(
+        root: PathBuf,
+        reason: impl Into<String>,
+        context: ClientContext,
+    ) -> Self {
+        let reason = reason.into();
+        Self::assemble(
+            root,
+            cache_budget_from_env(),
+            context,
+            McpKnobs::from_env(),
+            None,
+            Some(reason),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unattached_knobs(
+        root: PathBuf,
+        reason: impl Into<String>,
+        knobs: McpKnobs,
+        budget_bytes: u64,
+    ) -> Self {
+        Self::assemble(
+            root,
+            budget_bytes,
+            ClientContext::default_builtin(),
+            knobs,
+            None,
+            Some(reason.into()),
+        )
     }
 
     /// Catalog-only stand-in used by [`StartupFailedServer`]: never indexed.
@@ -2324,6 +2364,7 @@ impl AstrolabeServer {
             cache_budget_from_env(),
             context,
             McpKnobs::from_env(),
+            None,
             None,
         )
     }
@@ -2350,7 +2391,7 @@ impl AstrolabeServer {
             tracing::info!(child = %child.display(), "multi-project child");
         }
         let dispatch = DispatchState::new(children, knobs.clone(), budget);
-        Self::assemble(root, budget, context, knobs, Some(dispatch))
+        Self::assemble(root, budget, context, knobs, Some(dispatch), None)
     }
 
     #[cfg(test)]
@@ -2371,6 +2412,7 @@ impl AstrolabeServer {
             ClientContext::default_builtin(),
             knobs,
             Some(dispatch),
+            None,
         )
     }
 
@@ -2381,6 +2423,7 @@ impl AstrolabeServer {
             budget_bytes,
             ClientContext::default_builtin(),
             knobs,
+            None,
             None,
         )
     }
@@ -2403,6 +2446,7 @@ impl AstrolabeServer {
         context: ClientContext,
         knobs: McpKnobs,
         dispatch: Option<Arc<DispatchState>>,
+        unattached_reason: Option<String>,
     ) -> Self {
         let root = std::fs::canonicalize(&root).unwrap_or(root);
         let structured_output = structured_output_for(&context);
@@ -2412,12 +2456,13 @@ impl AstrolabeServer {
             context = %context.name,
             structured_output,
             always_load,
+            unattached = unattached_reason.is_some(),
             cache_budget_bytes = budget_bytes,
             "configured bounded file cache"
         );
         let loop_guard_config = knobs.loop_guard;
-        let dormant_parent =
-            dispatch.is_some() && !knobs.allow_non_git_root && !is_indexable_root(&root);
+        let dormant_parent = unattached_reason.is_some()
+            || (dispatch.is_some() && !knobs.allow_non_git_root && !is_indexable_root(&root));
         let primary = RootSession::new(root.clone(), knobs, budget_bytes);
         if dormant_parent {
             primary.mark_dormant();
@@ -2445,6 +2490,7 @@ impl AstrolabeServer {
             coverage_note_override: None,
             recent_symbols: Arc::new(crate::recent_symbol::RecentSymbols::new()),
             always_load,
+            unattached_reason,
             build_wait_budget: None,
         }
     }
@@ -2468,6 +2514,12 @@ impl AstrolabeServer {
     }
 
     pub fn start_indexing(&self) {
+        if self.unattached_reason.is_some() {
+            // Unattached (on-demand) mode: never index the startup root and
+            // wait until the first dynamic `index_root` activation to start the
+            // idle-eviction ticker.
+            return;
+        }
         if let Some(dispatch) = &self.dispatch {
             start_idle_ticker(
                 Some(Arc::clone(&self.primary)),
@@ -2558,9 +2610,10 @@ impl AstrolabeServer {
             return self.serving_primary();
         }
         let hint_path = Path::new(hint);
-        if astrolabe_core::paths::paths_eq_normalized(hint_path, self.primary.root.as_path())
-            || self.primary.root.to_string_lossy() == hint
-            || astrolabe_core::paths::display_path(&self.primary.root) == hint
+        if self.unattached_reason.is_none()
+            && (astrolabe_core::paths::paths_eq_normalized(hint_path, self.primary.root.as_path())
+                || self.primary.root.to_string_lossy() == hint
+                || astrolabe_core::paths::display_path(&self.primary.root) == hint)
         {
             return self.serving_primary();
         }
@@ -2578,19 +2631,61 @@ impl AstrolabeServer {
         {
             return match session::route_session(dispatch, hint) {
                 Ok(s) => Ok(s),
-                Err(msg) => Err(self.finish(text_error(msg))),
+                Err(msg) => {
+                    if let Some(unattached) = self.unattached_index_root_message() {
+                        Err(self.finish_error(unattached))
+                    } else {
+                        Err(self.finish(text_error(msg)))
+                    }
+                }
             };
         }
         self.serving_primary()
     }
 
-    /// The primary session, unless it is the dormant non-git parent of a
-    /// multi-project dispatcher: that one never serves a call.
+    /// The primary session, unless it is unattached (on-demand) or the dormant
+    /// non-git parent of a multi-project dispatcher: neither serves a call.
     fn serving_primary(&self) -> Result<Arc<RootSession>, CallToolResult> {
+        if let Some(msg) = self.unattached_index_root_message() {
+            return Err(self.finish_error(msg));
+        }
         if self.primary.is_dormant() {
             return Err(self.finish(text_error(non_git_index_root_message(&self.primary.root))));
         }
         Ok(Arc::clone(&self.primary))
+    }
+
+    fn unattached_index_root_message(&self) -> Option<String> {
+        let reason = self.unattached_reason.as_deref()?;
+        Some(format!(
+            "Astrolabe is running in unattached (on-demand) mode because no default index root was attached at startup ({}):\n\
+             {reason}\n\
+             Pass `index_root` (absolute path to a git repository or directory with .astrolabe/project.yml) to run this tool.\n\
+             confidence: unknown",
+            astrolabe_core::paths::display_path(&self.primary.root),
+        ))
+    }
+
+    fn finish_error(&self, message: String) -> CallToolResult {
+        if self.unattached_reason.is_none() {
+            return self.finish(text_error(message));
+        }
+        let mut result = text_error(message);
+        if self.structured_output {
+            let text = result
+                .content
+                .first()
+                .and_then(|block| block.as_text())
+                .map(|t| t.text.clone())
+                .unwrap_or_default();
+            result.structured_content = Some(json!({
+                "root": Value::Null,
+                "text": text,
+            }));
+        } else {
+            result.structured_content = None;
+        }
+        result
     }
 
     /// Wake a hard-hibernated index and wait briefly (bounded) for its warm
@@ -2625,16 +2720,16 @@ impl AstrolabeServer {
             let resolved = match resolve_call_index_root(raw) {
                 Ok(p) => p,
                 Err(msg) => {
-                    return Err(self.finish(text_error(format!(
+                    return Err(self.finish_error(format!(
                         "{msg}
 confidence: unknown"
-                    ))));
+                    )));
                 }
             };
             if let Some((session, rel_under)) = self.find_covering_session(&resolved) {
                 let caller_path = match path_relative_to_index_root(&resolved, path) {
                     Ok(path) => path,
-                    Err(message) => return Err(self.finish(text_error(message))),
+                    Err(message) => return Err(self.finish_error(message)),
                 };
                 let keep_path = nest_path_under_rel(caller_path.as_deref(), &rel_under);
                 let note = if rel_under.as_os_str().is_empty() {
@@ -2659,7 +2754,7 @@ confidence: unknown"
             }
             let keep_path = match path_relative_to_index_root(&resolved, path) {
                 Ok(path) => path,
-                Err(message) => return Err(self.finish(text_error(message))),
+                Err(message) => return Err(self.finish_error(message)),
             };
             let session = self.ensure_index_root_session(&resolved)?;
             return Ok(RouteOutcome {
@@ -2724,7 +2819,7 @@ confidence: unknown"
         if self.primary.knobs.allow_non_git_root || is_indexable_root(resolved) {
             return None;
         }
-        Some(self.finish(text_error(non_git_index_root_message(resolved))))
+        Some(self.finish_error(non_git_index_root_message(resolved)))
     }
 
     /// Open or reuse a [`RootSession`] for an absolute index root.
@@ -2732,7 +2827,9 @@ confidence: unknown"
         &self,
         resolved: &Path,
     ) -> Result<Arc<RootSession>, CallToolResult> {
-        if astrolabe_core::paths::paths_eq_normalized(resolved, self.primary.root.as_path()) {
+        if self.unattached_reason.is_none()
+            && astrolabe_core::paths::paths_eq_normalized(resolved, self.primary.root.as_path())
+        {
             return self.serving_primary();
         }
         if let Some(refused) = self.refuse_non_git_root(resolved) {
@@ -2857,6 +2954,9 @@ confidence: unknown"
     ) -> Result<RouteOutcome, CallToolResult> {
         let keep_path = path.map(str::to_string);
         let Some(dispatch) = &self.dispatch else {
+            if let Some(msg) = self.unattached_index_root_message() {
+                return Err(self.finish_error(msg));
+            }
             return Ok(RouteOutcome {
                 hint: String::new(),
                 path: keep_path,
@@ -3309,6 +3409,8 @@ confidence: unknown"
             }
             if let Some(avail) = multi_avail.as_deref() {
                 apply_multi_project_tool_metadata(tool, &mut schema, avail);
+            } else if self.unattached_reason.is_some() {
+                apply_unattached_tool_metadata(&mut schema);
             }
             if let Value::Object(slim) = schema {
                 tool.input_schema = Arc::new(slim);
@@ -4003,10 +4105,37 @@ fn tool_timeout_from_env() -> Option<std::time::Duration> {
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
-/// Stand-in server used when startup fails (bad root, oversized directory,
-/// bad flag): it still answers the MCP handshake and `tools/list`, and every
-/// `tools/call` returns the failure as an `isError` result, so the client UI
-/// shows the reason instead of a bare "connection closed".
+/// Clarify `index_root` in `tools/list` when running in unattached mode.
+fn apply_unattached_tool_metadata(schema: &mut Value) {
+    if let Some(Value::Object(props)) = schema.get_mut("properties") {
+        if let Some(Value::Object(index_root_prop)) = props.get_mut("index_root") {
+            index_root_prop.insert(
+                "description".to_string(),
+                Value::String(
+                    "Required in unattached mode: absolute path to a git repository (or directory with .astrolabe/project.yml) to index for this call."
+                        .to_string(),
+                ),
+            );
+        }
+    }
+}
+
+fn server_config_with_instructions(instructions: String) -> ServerConfig {
+    ServerConfig::new(
+        ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build(),
+    )
+    .with_protocol_version(ProtocolVersion::V_2026_07_28)
+    .with_server_info(Implementation::new("astrolabe", env!("CARGO_PKG_VERSION")))
+    .with_instructions(instructions)
+}
+
+/// Stand-in server used when startup fails (bad flag, missing directory):
+/// it still answers the MCP handshake and `tools/list`, and every `tools/call`
+/// returns the failure as an `isError` result, so the client UI shows the
+/// reason instead of a bare "connection closed".
 #[derive(Clone)]
 pub struct StartupFailedServer {
     message: String,
@@ -4016,7 +4145,7 @@ pub struct StartupFailedServer {
 impl StartupFailedServer {
     pub fn new(message: impl Into<String>, context: ClientContext) -> Self {
         let message = message.into();
-        // Only supplies the catalog and protocol negotiation; never indexed.
+        // Only supplies the catalog and protocol negotiation; never indexed or exposed.
         let inner = AstrolabeServer::new_placeholder(std::env::temp_dir(), context);
         Self { message, inner }
     }
@@ -4031,7 +4160,9 @@ impl StartupFailedServer {
 
 impl ServerHandler for StartupFailedServer {
     fn get_info(&self) -> ServerConfig {
-        self.inner.get_info()
+        server_config_with_instructions(crate::instructions::startup_failed_instructions(
+            &self.message,
+        ))
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -4043,7 +4174,11 @@ impl ServerHandler for StartupFailedServer {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
-        self.inner.initialize(request, context).await
+        let result = self.negotiate_initialize(&request)?;
+        let mut peer_info = request;
+        peer_info.protocol_version = result.protocol_version.clone();
+        context.peer.set_peer_info(peer_info);
+        Ok(result)
     }
 
     async fn list_tools(
@@ -7231,19 +7366,16 @@ impl ServerHandler for AstrolabeServer {
             .as_ref()
             .map(|d| d.children.as_slice())
             .unwrap_or(&[]);
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .build(),
-        )
-        .with_protocol_version(ProtocolVersion::V_2026_07_28)
-        .with_server_info(Implementation::new("astrolabe", env!("CARGO_PKG_VERSION")))
-        .with_instructions(crate::instructions::connection_instructions_for_workspace(
-            &self.context.name,
-            &self.root,
-            children,
-        ))
+        let instructions = if let Some(reason) = &self.unattached_reason {
+            crate::instructions::unattached_instructions(&self.context.name, &self.root, reason)
+        } else {
+            crate::instructions::connection_instructions_for_workspace(
+                &self.context.name,
+                &self.root,
+                children,
+            )
+        };
+        server_config_with_instructions(instructions)
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -7340,7 +7472,9 @@ impl ServerHandler for AstrolabeServer {
                 Err(error) => {
                     tracing::error!(tool = %tool_name, %error, "tool body panicked");
                     Ok(self
-                        .finish(text_error(format!("{tool_name} internal error (logged). confidence: unknown")))
+                        .finish_error(format!(
+                            "{tool_name} internal error (logged). confidence: unknown"
+                        ))
                         .into())
                 }
             },
@@ -7352,10 +7486,10 @@ impl ServerHandler for AstrolabeServer {
                 flag.store(true, Ordering::Relaxed);
                 let secs = timeout.map(|d| d.as_secs()).unwrap_or_default();
                 Ok(self
-                    .finish(text_error(format!(
+                    .finish_error(format!(
                         "{tool_name} did not finish within {secs}s; gave up waiting. Narrow the scope (path_filter / aggregate) and retry;\
                          adjust ASTROLABE_TOOL_TIMEOUT_SECS if needed. confidence: unknown"
-                    )))
+                    ))
                     .into())
             }
         }
@@ -16979,5 +17113,396 @@ mod mcp_routing_tests {
         codex_server.stop_watching();
         single.stop_watching();
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn unattached_server_requires_index_root_and_serves_all_seven_tools() {
+        let parent = tmp("unattached");
+        let startup_dir = parent.join("plain_startup");
+        let repo = parent.join("repo_ok");
+        let plain_other = parent.join("plain_other");
+        std::fs::create_dir_all(&startup_dir).unwrap();
+        std::fs::create_dir_all(&plain_other).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src").join("lib.rs"),
+            "pub fn unattached_marker() -> u8 { 7 }\npub fn caller() -> u8 { unattached_marker() }\n",
+        )
+        .unwrap();
+
+        let reason = format!(
+            "Astrolabe refused to index {}: found more than 20000 files (limit 20000).",
+            startup_dir.display()
+        );
+        let knobs = crate::knobs::McpKnobs {
+            watch_mode: None,
+            loop_guard: crate::loop_guard::LoopGuardConfig {
+                repeat_max: 0,
+                rate_max: 0,
+                ..Default::default()
+            },
+            ..crate::knobs::McpKnobs::default()
+        };
+        let mut server =
+            AstrolabeServer::with_unattached_knobs(startup_dir.clone(), reason.clone(), knobs, 8 << 20);
+        server.structured_output = false;
+        assert!(server.primary.is_dormant());
+        server.start_indexing();
+
+        let instructions = server.get_info().instructions.unwrap_or_default();
+        assert!(instructions.contains("unattached (on-demand) mode"), "{instructions}");
+        assert!(instructions.contains(&reason), "{instructions}");
+        assert!(!instructions.contains("index_root: "), "{instructions}");
+        let temp_disp = astrolabe_core::paths::display_path(&std::env::temp_dir());
+        assert!(
+            !instructions.contains(&format!("index_root: {temp_disp}")),
+            "{instructions}"
+        );
+
+        for tool in server.listed_tools() {
+            let desc = tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("index_root"))
+                .and_then(|p| p.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            assert!(
+                desc.contains("Required in unattached mode"),
+                "tool `{}` must clarify index_root requirement: {desc}",
+                tool.name
+            );
+        }
+
+        let startup_disp =
+            astrolabe_core::paths::display_path(&startup_dir.canonicalize().unwrap());
+        let repo_disp = astrolabe_core::paths::display_path(&repo.canonicalize().unwrap());
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        // Without index_root, all 7 tools return an actionable error without
+        // claiming startup_dir is the active index_root.
+        let omitted_calls = [
+            (
+                "get_lang",
+                server.get_lang(Parameters(BudgetOnly {
+                    root: None,
+                    index_root: None,
+                    budget_tokens: 400,
+                })),
+            ),
+            (
+                "resolve_contx",
+                server.resolve_contx(Parameters(ResolveContextParams {
+                    root: None,
+                    index_root: None,
+                    task_description: "unattached_marker".into(),
+                    budget_tokens: 400,
+                    dedup: None,
+                    agent_id: None,
+                    offset: 0,
+                    path_filter: None,
+                })),
+            ),
+            (
+                "find_symbol",
+                server.find_symbol(Parameters(QueryParams {
+                    root: None,
+                    index_root: None,
+                    query: "unattached_marker".into(),
+                    include_body: false,
+                    substring: None,
+                    kind: None,
+                    path_filter: None,
+                    depth: 0,
+                    budget_tokens: 400,
+                    offset: 0,
+                    dedup: None,
+                    agent_id: None,
+                })),
+            ),
+            (
+                "search_code",
+                server.search_code(Parameters(SearchParams {
+                    agent_id: None,
+                    root: None,
+                    index_root: None,
+                    query: "unattached_marker".into(),
+                    ..search_params("unattached_marker")
+                })),
+            ),
+            (
+                "find_refs",
+                server.find_refs(Parameters(crate::precise_tools::FindRefsParams {
+                    root: None,
+                    index_root: None,
+                    symbol: "unattached_marker".into(),
+                    path: Some("src/lib.rs".into()),
+                    line: Some(0),
+                    character: None,
+                    budget_tokens: 400,
+                    offset: None,
+                    dry_run_rename: None,
+                })),
+            ),
+            (
+                "goto_def",
+                server.goto_def(Parameters(crate::precise_tools::GotoDefParams {
+                    root: None,
+                    index_root: None,
+                    path: "src/lib.rs".into(),
+                    symbol: Some("unattached_marker".into()),
+                    line: Some(1),
+                    character: None,
+                    budget_tokens: 400,
+                    offset: None,
+                })),
+            ),
+            (
+                "get_diag",
+                server.get_diag(Parameters(crate::precise_tools::GetDiagParams {
+                    root: None,
+                    index_root: None,
+                    path: "src/lib.rs".into(),
+                    severity: None,
+                    budget_tokens: 400,
+                    lsp: None,
+                })),
+            ),
+        ];
+        for (name, res) in omitted_calls {
+            assert_eq!(res.is_error, Some(true), "{name} should error without index_root");
+            let body = text(&res);
+            assert!(
+                body.contains("unattached (on-demand) mode"),
+                "{name}: {body}"
+            );
+            assert!(body.contains("Pass `index_root`"), "{name}: {body}");
+            assert!(
+                !body.starts_with(&format!("index_root: {startup_disp}")),
+                "{name} must not report startup_dir as index_root: {body}"
+            );
+        }
+
+        // Non-git explicit index_root is still refused without leaking startup_dir.
+        let non_git_res = server.get_lang(Parameters(BudgetOnly {
+            root: None,
+            index_root: Some(plain_other.to_string_lossy().into_owned()),
+            budget_tokens: 400,
+        }));
+        assert_eq!(non_git_res.is_error, Some(true));
+        let non_git_text = text(&non_git_res);
+        assert!(
+            non_git_text.contains("is not inside a git repository"),
+            "{non_git_text}"
+        );
+        assert!(
+            !non_git_text.starts_with(&format!("index_root: {startup_disp}")),
+            "{non_git_text}"
+        );
+
+        // Valid explicit index_root activates the repo lazily and serves all 7 tools.
+        let lang = until_ready(|| {
+            server.get_lang(Parameters(BudgetOnly {
+                root: None,
+                index_root: Some(repo_str.clone()),
+                budget_tokens: 800,
+            }))
+        });
+        assert!(
+            lang.starts_with(&format!("index_root: {repo_disp}")),
+            "{lang}"
+        );
+        assert!(lang.contains("rust"), "{lang}");
+
+        let ctx = until_ready(|| {
+            server.resolve_contx(Parameters(ResolveContextParams {
+                root: None,
+                index_root: Some(repo_str.clone()),
+                task_description: "unattached_marker".into(),
+                budget_tokens: 800,
+                dedup: Some(false),
+                agent_id: None,
+                offset: 0,
+                path_filter: None,
+            }))
+        });
+        assert!(ctx.starts_with(&format!("index_root: {repo_disp}")), "{ctx}");
+        assert!(ctx.contains("src/lib.rs"), "{ctx}");
+
+        let sym = until_ready(|| {
+            server.find_symbol(Parameters(QueryParams {
+                root: None,
+                index_root: Some(repo_str.clone()),
+                query: "unattached_marker".into(),
+                include_body: false,
+                substring: None,
+                kind: None,
+                path_filter: None,
+                depth: 0,
+                budget_tokens: 800,
+                offset: 0,
+                dedup: Some(false),
+                agent_id: None,
+            }))
+        });
+        assert!(sym.starts_with(&format!("index_root: {repo_disp}")), "{sym}");
+        assert!(sym.contains("unattached_marker"), "{sym}");
+
+        let search = until_ready(|| {
+            server.search_code(Parameters(SearchParams {
+                agent_id: None,
+                root: None,
+                index_root: Some(repo_str.clone()),
+                query: "unattached_marker".into(),
+                ..search_params("unattached_marker")
+            }))
+        });
+        assert!(
+            search.starts_with(&format!("index_root: {repo_disp}")),
+            "{search}"
+        );
+        assert!(search.contains("src/lib.rs"), "{search}");
+
+        for (name, res) in [
+            (
+                "find_refs",
+                server.find_refs(Parameters(crate::precise_tools::FindRefsParams {
+                    root: None,
+                    index_root: Some(repo_str.clone()),
+                    symbol: "unattached_marker".into(),
+                    path: Some("src/lib.rs".into()),
+                    line: Some(0),
+                    character: None,
+                    budget_tokens: 800,
+                    offset: None,
+                    dry_run_rename: None,
+                })),
+            ),
+            (
+                "goto_def",
+                server.goto_def(Parameters(crate::precise_tools::GotoDefParams {
+                    root: None,
+                    index_root: Some(repo_str.clone()),
+                    path: "src/lib.rs".into(),
+                    symbol: Some("unattached_marker".into()),
+                    line: Some(1),
+                    character: None,
+                    budget_tokens: 800,
+                    offset: None,
+                })),
+            ),
+            (
+                "get_diag",
+                server.get_diag(Parameters(crate::precise_tools::GetDiagParams {
+                    root: None,
+                    index_root: Some(repo_str.clone()),
+                    path: "src/lib.rs".into(),
+                    severity: None,
+                    budget_tokens: 800,
+                    lsp: None,
+                })),
+            ),
+        ] {
+            let body = text(&res);
+            assert!(
+                body.starts_with(&format!("index_root: {repo_disp}")),
+                "{name} must run against {repo_disp}: {body}"
+            );
+            assert!(
+                !body.contains("unattached (on-demand) mode"),
+                "{name} must not fall back to unattached error: {body}"
+            );
+        }
+
+        // Unattached mode never creates .astrolabe/ or shared_index state on startup_dir.
+        assert!(server.shared.is_none());
+        assert!(!startup_dir.join(".astrolabe").exists());
+
+        // After dynamic_roots is active, an unmatched hint must not leak
+        // startup_dir or suggest multi-project root="*" routing.
+        let bad_route = server
+            .route_session_for("/no/such/unattached/hint")
+            .expect_err("unmatched dynamic_roots hint must error");
+        let bad_route_text = text(&bad_route);
+        assert!(
+            bad_route_text.contains("Pass `index_root`"),
+            "{bad_route_text}"
+        );
+        assert!(!bad_route_text.contains("root=\"*\""), "{bad_route_text}");
+        assert!(
+            !bad_route_text.starts_with(&format!("index_root: {startup_disp}")),
+            "{bad_route_text}"
+        );
+
+        // structured_output=true reports root: null instead of startup_dir on unattached errors.
+        let mut structured = server.clone();
+        structured.structured_output = true;
+        let structured_err = structured.get_lang(Parameters(BudgetOnly {
+            root: None,
+            index_root: None,
+            budget_tokens: 400,
+        }));
+        assert_eq!(structured_err.is_error, Some(true));
+        let sc = structured_err
+            .structured_content
+            .expect("structured_content on unattached error");
+        assert_eq!(sc.get("root"), Some(&Value::Null), "{sc}");
+        assert!(
+            sc.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Pass `index_root`") && !t.starts_with("index_root:")),
+            "{sc}"
+        );
+
+        // With allow_non_git_root=true, even explicit index_root == startup_dir routes via dynamic_roots.
+        let allowed_knobs = crate::knobs::McpKnobs {
+            watch_mode: None,
+            allow_non_git_root: true,
+            ..crate::knobs::McpKnobs::default()
+        };
+        let mut allowed = AstrolabeServer::with_unattached_knobs(
+            startup_dir.clone(),
+            reason,
+            allowed_knobs,
+            8 << 20,
+        );
+        allowed.structured_output = false;
+        let allowed_lang = until_ready(|| {
+            allowed.get_lang(Parameters(BudgetOnly {
+                root: None,
+                index_root: Some(startup_dir.to_string_lossy().into_owned()),
+                budget_tokens: 400,
+            }))
+        });
+        assert!(
+            allowed_lang.starts_with(&format!("index_root: {startup_disp}")),
+            "{allowed_lang}"
+        );
+
+        server.stop_watching();
+        allowed.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn startup_failed_server_instructions_do_not_leak_temp_dir() {
+        let failed = StartupFailedServer::new(
+            "not a directory: /no/such/astrolabe/path",
+            ClientContext::default_builtin(),
+        );
+        let instructions = failed.get_info().instructions.unwrap_or_default();
+        assert!(instructions.contains("failed to start"), "{instructions}");
+        assert!(
+            instructions.contains("not a directory: /no/such/astrolabe/path"),
+            "{instructions}"
+        );
+        assert!(!instructions.contains("index_root:"), "{instructions}");
+        let temp_disp = astrolabe_core::paths::display_path(&std::env::temp_dir());
+        assert!(!instructions.contains(&temp_disp), "{instructions}");
+        let err = failed.failure_result();
+        assert_eq!(err.is_error, Some(true));
+        let body = text(&err);
+        assert!(body.contains("Astrolabe failed to start"), "{body}");
     }
 }

@@ -264,10 +264,22 @@ fn build_server(
             AstrolabeServer::with_multi_project(root, children, context)
         }
         refuse @ (ResolvedRoot::TooLarge { .. } | ResolvedRoot::NotGit(_)) => {
+            let root = match &refuse {
+                ResolvedRoot::TooLarge { root, .. } | ResolvedRoot::NotGit(root) => root.clone(),
+                _ => unreachable!(),
+            };
             let msg = refuse
                 .refuse_guidance()
                 .expect("TooLarge and NotGit always have guidance");
-            return Err(StartupFailure::new(msg, 2));
+            if std::io::stdin().is_terminal() {
+                return Err(StartupFailure::new(msg, 2));
+            }
+            eprintln!("{msg}");
+            tracing::warn!(
+                root = %root.display(),
+                "startup root not directly indexable; starting in unattached (on-demand index_root) mode"
+            );
+            AstrolabeServer::with_unattached(root, msg, context)
         }
     };
     Ok(server)
