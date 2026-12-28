@@ -142,7 +142,7 @@ function mergeJsonMcpFile(filePath, entry, { create = true, mergeOptions } = {})
   let created = false;
   if (exists(filePath)) {
     const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    doc = JSON.parse(raw);
+    doc = raw.trim() === '' ? {} : JSON.parse(raw);
     if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
       throw new Error(`${filePath} root must be a JSON object`);
     }
@@ -336,7 +336,8 @@ function checkCursorAllowlist(home, { env = process.env, configDir = null } = {}
   }
   let doc;
   try {
-    doc = JSON.parse(fs.readFileSync(permissionsPath, 'utf8').replace(/^\uFEFF/, ''));
+    const raw = fs.readFileSync(permissionsPath, 'utf8').replace(/^\uFEFF/, '');
+    doc = raw.trim() === '' ? {} : JSON.parse(raw);
   } catch (error) {
     return {
       filePath: permissionsPath,
@@ -388,7 +389,8 @@ function mergeCursorPermissions(
   let doc = {};
   let created = false;
   if (exists(permissionsPath)) {
-    doc = JSON.parse(fs.readFileSync(permissionsPath, 'utf8').replace(/^\uFEFF/, ''));
+    const raw = fs.readFileSync(permissionsPath, 'utf8').replace(/^\uFEFF/, '');
+    doc = raw.trim() === '' ? {} : JSON.parse(raw);
     if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
       throw new Error(`${permissionsPath} root must be a JSON object`);
     }

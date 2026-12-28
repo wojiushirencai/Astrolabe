@@ -114,6 +114,7 @@ function hasLegacyAntigravityEntry(home, { existsFn = fs.existsSync } = {}) {
   if (!existsFn(legacyPath)) return null;
   try {
     const raw = fs.readFileSync(legacyPath, 'utf8').replace(/^\uFEFF/, '');
+    if (raw.trim() === '') return null;
     const doc = JSON.parse(raw);
     if (
       doc &&

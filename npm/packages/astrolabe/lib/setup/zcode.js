@@ -91,8 +91,8 @@ function mergeZcodeConfigFile(
   let created = false;
   let doc = {};
   if (existsFn(filePath)) {
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^﻿/, '');
-    doc = JSON.parse(raw);
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    doc = raw.trim() === '' ? {} : JSON.parse(raw);
     if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
       throw new Error(`${filePath} root must be a JSON object`);
     }

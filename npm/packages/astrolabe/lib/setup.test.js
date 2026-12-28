@@ -6747,3 +6747,71 @@ test('run.js formatEntryPreview redacts non-PATH/non-ASTROLABE env secrets witho
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('empty / whitespace / BOM-only JSON and JSONC config files are treated as empty objects while invalid JSON still throws', () => {
+  const home = tmpHome();
+  try {
+    const emptyPath = path.join(home, 'empty-bin');
+    fs.mkdirSync(emptyPath, { recursive: true });
+    const launch = { command: 'astrolabe', args: ['.'] };
+
+    // 1. Antigravity real-world case: 0-byte ~/.gemini/config/mcp_config.json
+    const agyMcp = path.join(home, '.gemini', 'config', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(agyMcp), { recursive: true });
+    fs.writeFileSync(agyMcp, '');
+    const res = spawnSync(
+      process.execPath,
+      [BIN, 'setup', '--yes', '--clients=antigravity', '--native', '--home', home],
+      { encoding: 'utf8', env: { ...process.env, HOME: home, PATH: emptyPath } },
+    );
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const agyWritten = JSON.parse(fs.readFileSync(agyMcp, 'utf8'));
+    assert.equal(agyWritten.mcpServers.astrolabe.command, 'astrolabe');
+    assert.deepEqual(agyWritten.mcpServers.astrolabe.args, ['.']);
+    assert.equal(agyWritten.mcpServers.astrolabe.timeoutSeconds, 300);
+
+    // 2. BOM + whitespace in mergeJsonMcpFile succeeds, while malformed JSON still throws
+    const bomWsMcp = path.join(home, 'bom-ws.json');
+    fs.writeFileSync(bomWsMcp, '\uFEFF  \n\t ');
+    const merged = clientsMod.mergeJsonMcpFile(bomWsMcp, { command: 'astrolabe', args: ['.'] });
+    assert.equal(merged.doc.mcpServers.astrolabe.command, 'astrolabe');
+
+    const brokenJson = path.join(home, 'broken.json');
+    fs.writeFileSync(brokenJson, '{broken');
+    assert.throws(() => clientsMod.mergeJsonMcpFile(brokenJson, { command: 'astrolabe', args: ['.'] }));
+
+    // 3. ZCode, OpenCode, Cursor permissions.json, and hook-strip targets handle 0-byte files cleanly
+    const zcodePath = path.join(home, 'zcode.json');
+    fs.writeFileSync(zcodePath, '');
+    const zcodeRes = clientsMod.mergeZcodeConfigFile(zcodePath, launch);
+    assert.equal(zcodeRes.doc.mcp.servers.astrolabe.command, 'astrolabe');
+
+    const ocPath = path.join(home, 'opencode.jsonc');
+    fs.writeFileSync(ocPath, '\uFEFF  \n');
+    const ocRes = clientsMod.mergeOpenCodeMcpFile(ocPath, launch);
+    const ocParsed = clientsMod.parseJsonc(ocRes.text);
+    assert.deepEqual(ocParsed.mcp.astrolabe.command, ['astrolabe', '.']);
+
+    const cursorPerm = path.join(home, '.cursor', 'permissions.json');
+    fs.mkdirSync(path.dirname(cursorPerm), { recursive: true });
+    fs.writeFileSync(cursorPerm, '');
+    const allowCheck = clientsMod.checkCursorAllowlist(home);
+    assert.equal(allowCheck.status, 'empty');
+    const permMerged = clientsMod.mergeCursorPermissions(home);
+    assert.ok(permMerged.doc.mcpAllowlist.includes('astrolabe:find_symbol'));
+
+    for (const [name, fn] of [
+      ['claude-hooks.json', clientsMod.stripClaudeCodeHooksSettings],
+      ['cursor-hooks.json', clientsMod.stripCursorHooksFile],
+      ['codebuddy-hooks.json', clientsMod.stripCodebuddyHooksSettings],
+      ['grok-hooks.json', clientsMod.stripGrokHooksFile],
+    ]) {
+      const p = path.join(home, name);
+      fs.writeFileSync(p, ' \n');
+      const stripped = fn(p);
+      assert.equal(stripped.skipped, true, `${name} should skip cleanly`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

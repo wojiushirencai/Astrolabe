@@ -315,8 +315,8 @@ function mergeCursorHooksFile(
   let created = false;
   let doc = {};
   if (existsFn(filePath)) {
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^﻿/, '');
-    doc = JSON.parse(raw);
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    doc = raw.trim() === '' ? {} : JSON.parse(raw);
     if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
       throw new Error(`${filePath} root must be a JSON object`);
     }
@@ -377,7 +377,7 @@ function stripCursorHooksFile(
   }
   const text = fs.readFileSync(filePath, 'utf8');
   const raw = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const doc = JSON.parse(raw);
+  const doc = raw.trim() === '' ? {} : JSON.parse(raw);
   if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error(`${filePath} root must be a JSON object`);
   }
@@ -811,7 +811,9 @@ function effectiveCursorConfig(home, projectRoot, { env = process.env, configDir
   const globalPath = path.join(resolveCursorConfigDir(home, env, configDir), 'mcp.json');
   const read = (filePath) => {
     try {
-      const doc = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+      const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      if (raw.trim() === '') return { found: false };
+      const doc = JSON.parse(raw);
       if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { error: 'invalid JSON object' };
       const found = doc.mcpServers && Object.hasOwn(doc.mcpServers, SERVER_NAME);
       return { found: Boolean(found), server: found ? doc.mcpServers[SERVER_NAME] : null };

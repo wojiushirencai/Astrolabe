@@ -42,7 +42,7 @@ function stripGrokHooksFile(
     return { skipped: true, reason: `missing ${filePath}` };
   }
   const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-  const doc = JSON.parse(raw);
+  const doc = raw.trim() === '' ? {} : JSON.parse(raw);
   if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error(`${filePath} root must be a JSON object`);
   }

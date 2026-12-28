@@ -116,11 +116,17 @@ function mergeOpenCodeMcpFile(filePath, launch, { create = true, existsFn = fs.e
   let parsedDoc = null;
   if (existsFn(filePath)) {
     raw = fs.readFileSync(filePath, 'utf8');
-    try {
-      parsedDoc = parseJsonc(raw);
-      format = detectOpenCodeMcpFormat(parsedDoc);
-    } catch (err) {
-      throw new Error(`${filePath} is not valid JSON/JSONC: ${err.message}`);
+    if (raw.replace(/^\uFEFF/, '').trim() === '') {
+      parsedDoc = {};
+      format = 'v1';
+      raw = '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
+    } else {
+      try {
+        parsedDoc = parseJsonc(raw);
+        format = detectOpenCodeMcpFormat(parsedDoc);
+      } catch (err) {
+        throw new Error(`${filePath} is not valid JSON/JSONC: ${err.message}`);
+      }
     }
   } else if (!create) {
     return { skipped: true, reason: `missing ${filePath} (will not create)` };
