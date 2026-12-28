@@ -132,7 +132,8 @@ function mergeEnvMaps(nextEnv, existingEnv) {
  *   deleted, collapses `PATH`/`Path` case collisions, and refuses to let an
  *   empty existing `PATH` overwrite a non-empty managed `PATH`. Only attaches
  *   `[envKey]` when non-empty.
- * - Preserves boolean `existingEntry.disabled` when `nextEntry.disabled` is undefined.
+ * - Preserves boolean `existingEntry.disabled` and `existingEntry.enabled` when the
+ *   corresponding field on `nextEntry` is undefined.
  * - Preserves `preserveTimeoutKeys`: when `nextEntry[k]` is undefined, preserves
  *   `existingEntry[k]` verbatim (even `0` or `"60s"`); when `nextEntry[k]` is
  *   defined, preserves `existingEntry[k]` if it is a finite positive number
@@ -166,6 +167,9 @@ function mergeServerEntry(
 
   if (typeof existingEntry.disabled === 'boolean' && next.disabled === undefined) {
     out.disabled = existingEntry.disabled;
+  }
+  if (typeof existingEntry.enabled === 'boolean' && next.enabled === undefined) {
+    out.enabled = existingEntry.enabled;
   }
 
   const timeoutKeys = Array.isArray(preserveTimeoutKeys) ? preserveTimeoutKeys : [];

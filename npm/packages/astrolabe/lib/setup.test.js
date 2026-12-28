@@ -5466,9 +5466,9 @@ test('merge-entry.js: mergeServerEntry preserves user env/environment, disabled,
   assert.equal(Object.hasOwn(emptyEnv, 'env'), false);
 
   // Existing user entry: user env overrides win, new nextEnv keys added,
-  // boolean disabled, user-pinned cwd (when nextEntry omits cwd), larger timeouts,
-  // and unknown keys preserved; managed keys omitted by nextEntry
-  // (alwaysLoad, tools, enabled, type) are NOT carried over.
+  // boolean disabled/enabled, user-pinned cwd (when nextEntry omits cwd), larger timeouts,
+  // and unknown keys preserved; other managed keys omitted by nextEntry
+  // (alwaysLoad, tools, type) are NOT carried over.
   const existing = {
     command: 'old-cmd',
     args: ['old'],
@@ -5493,7 +5493,7 @@ test('merge-entry.js: mergeServerEntry preserves user env/environment, disabled,
   assert.deepEqual(merged.args, ['.']);
   assert.equal(Object.hasOwn(merged, 'type'), false);
   assert.equal(merged.cwd, '/user/pinned/cwd');
-  assert.equal(Object.hasOwn(merged, 'enabled'), false);
+  assert.equal(merged.enabled, false);
   assert.equal(Object.hasOwn(merged, 'alwaysLoad'), false);
   assert.equal(Object.hasOwn(merged, 'tools'), false);
   assert.equal(merged.disabled, false);
@@ -5554,7 +5554,7 @@ test('merge-entry.js: mergeServerEntry preserves user env/environment, disabled,
     { envKey: 'environment' },
   );
   assert.deepEqual(ocMerged.command, ['astrolabe', '.']);
-  assert.equal(Object.hasOwn(ocMerged, 'enabled'), false);
+  assert.equal(ocMerged.enabled, true);
   assert.deepEqual(ocMerged.environment, { FOO: 'bar', ASTROLABE_LSP_TIMEOUT: '750' });
   assert.equal(Object.hasOwn(ocMerged, 'env'), false);
   assert.equal(ocMerged.timeout, 90000);
@@ -6815,3 +6815,151 @@ test('empty / whitespace / BOM-only JSON and JSONC config files are treated as e
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('mergeServerEntry and OpenCode v1/v2/mcpServers preserve boolean enabled', () => {
+  const home = tmpHome();
+  try {
+    const launch = { command: 'astrolabe', args: ['.'] };
+
+    // Direct mergeServerEntry symmetry with disabled
+    const preservedFalse = mergeEntryMod.mergeServerEntry(
+      { command: 'old', args: ['.'], enabled: false },
+      { command: 'astrolabe', args: ['.'] },
+    );
+    assert.equal(preservedFalse.enabled, false);
+
+    const preservedTrue = mergeEntryMod.mergeServerEntry(
+      { command: 'old', args: ['.'], enabled: true },
+      { command: 'astrolabe', args: ['.'] },
+    );
+    assert.equal(preservedTrue.enabled, true);
+
+    const explicitNextWins = mergeEntryMod.mergeServerEntry(
+      { command: 'old', args: ['.'], enabled: false },
+      { command: 'astrolabe', args: ['.'], enabled: true },
+    );
+    assert.equal(explicitNextWins.enabled, true);
+
+    // OpenCode V2
+    const ocV2 = path.join(home, 'opencode-v2.jsonc');
+    fs.writeFileSync(
+      ocV2,
+      JSON.stringify({
+        mcp: {
+          servers: {
+            astrolabe: { type: 'local', command: ['old'], enabled: false },
+          },
+        },
+      }),
+    );
+    const v2Res = opencodeMod.mergeOpenCodeMcpFile(ocV2, launch);
+    assert.equal(v2Res.format, 'v2');
+    assert.equal(v2Res.entry.enabled, false);
+    assert.equal(clientsMod.parseJsonc(v2Res.text).mcp.servers.astrolabe.enabled, false);
+
+    // OpenCode mcpServers
+    const ocMcpServers = path.join(home, 'opencode-mcp-servers.jsonc');
+    fs.writeFileSync(
+      ocMcpServers,
+      JSON.stringify({
+        mcpServers: {
+          astrolabe: { command: 'old', args: ['.'], enabled: false },
+        },
+      }),
+    );
+    const mcpServersRes = opencodeMod.mergeOpenCodeMcpFile(ocMcpServers, launch);
+    assert.equal(mcpServersRes.format, 'mcpServers');
+    assert.equal(mcpServersRes.entry.enabled, false);
+    assert.equal(clientsMod.parseJsonc(mcpServersRes.text).mcpServers.astrolabe.enabled, false);
+
+    // OpenCode V1 still preserves enabled: false
+    const ocV1 = path.join(home, 'opencode-v1.jsonc');
+    fs.writeFileSync(
+      ocV1,
+      JSON.stringify({
+        mcp: {
+          astrolabe: { type: 'local', command: ['old'], enabled: false },
+        },
+      }),
+    );
+    const v1Res = opencodeMod.mergeOpenCodeMcpFile(ocV1, launch);
+    assert.equal(v1Res.format, 'v1');
+    assert.equal(v1Res.entry.enabled, false);
+    assert.equal(clientsMod.parseJsonc(v1Res.text).mcp.astrolabe.enabled, false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('comment-only JSONC merges cleanly while malformed JSONC still throws', () => {
+  const home = tmpHome();
+  try {
+    const launch = { command: 'astrolabe', args: ['.'] };
+
+    assert.deepEqual(clientsMod.parseJsonc('// user note\n'), {});
+    assert.deepEqual(clientsMod.parseJsonc('\uFEFF/* block comment */\n// line comment\n'), {});
+
+    const commentOnly = path.join(home, 'comment-only.jsonc');
+    fs.writeFileSync(commentOnly, '// user note\n/* block { brace */\n');
+    const res = opencodeMod.mergeOpenCodeMcpFile(commentOnly, launch);
+    const parsed = clientsMod.parseJsonc(res.text);
+    assert.deepEqual(parsed.mcp.astrolabe.command, ['astrolabe', '.']);
+    assert.equal(parsed.mcp.astrolabe.enabled, true);
+
+    const malformed = path.join(home, 'malformed.jsonc');
+    fs.writeFileSync(malformed, '// user note\n{ broken');
+    assert.throws(() => opencodeMod.mergeOpenCodeMcpFile(malformed, launch), /not valid JSON\/JSONC/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('removeAstrolabeFromDisabled treats 0-byte and BOM+whitespace disabled.json as skipped no-op', () => {
+  const home = tmpHome();
+  try {
+    const emptyDisabled = path.join(home, 'empty-disabled.json');
+    fs.writeFileSync(emptyDisabled, '');
+    assert.deepEqual(cursorMod.removeAstrolabeFromDisabled(emptyDisabled), {
+      filePath: emptyDisabled,
+      skipped: true,
+      changed: false,
+      doc: null,
+    });
+
+    const bomWsDisabled = path.join(home, 'bom-ws-disabled.json');
+    fs.writeFileSync(bomWsDisabled, '\uFEFF  \n\t ');
+    assert.deepEqual(cursorMod.removeAstrolabeFromDisabled(bomWsDisabled), {
+      filePath: bomWsDisabled,
+      skipped: true,
+      changed: false,
+      doc: null,
+    });
+
+    const brokenDisabled = path.join(home, 'broken-disabled.json');
+    fs.writeFileSync(brokenDisabled, '{broken');
+    assert.throws(() => cursorMod.removeAstrolabeFromDisabled(brokenDisabled));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('redactTomlPreviewBlock handles braces in trailing comments and quoted values', () => {
+  const input = [
+    '[mcp_servers.astrolabe]',
+    'env = { TOKEN = "secret", PATH = "/usr/bin" } # {keep}',
+    'env = { TOKEN = "val}with}braces", ASTROLABE_LSP_TIMEOUT = "300" } # note }',
+    "env = { TOKEN = 'lit}brace', PATH = \"/usr/bin\" } # {keep}",
+  ].join('\n');
+
+  const out = runMod.redactTomlPreviewBlock(input);
+  assert.equal(
+    out,
+    [
+      '[mcp_servers.astrolabe]',
+      'env = { TOKEN = "[redacted]", PATH = "/usr/bin" } # {keep}',
+      'env = { TOKEN = "[redacted]", ASTROLABE_LSP_TIMEOUT = "300" } # note }',
+      'env = { TOKEN = "[redacted]", PATH = "/usr/bin" } # {keep}',
+    ].join('\n'),
+  );
+});
+

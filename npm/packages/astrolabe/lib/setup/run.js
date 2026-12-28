@@ -98,17 +98,55 @@ function redactTomlPreviewBlock(block) {
   return block
     .split('\n')
     .map((line) => {
-      const inlineMatch = line.match(/^([ \t]*env[ \t]*=[ \t]*\{)(.*)(\}[ \t]*(?:#.*)?)$/);
-      if (inlineMatch) {
-        const inner = inlineMatch[2].replace(
-          /([A-Za-z0-9_-]+|"[^"]+"|'[^']+')([ \t]*=[ \t]*)("(?:\\.|[^"\\])*"|'[^']*'|[^,}]+)/g,
-          (full, rawKey, eq, rawVal) => {
-            const unquoted = rawKey.replace(/^["']|["']$/g, '');
-            if (isPreviewVisibleEnvKey(unquoted)) return full;
-            return `${rawKey}${eq}"[redacted]"`;
-          },
-        );
-        return `${inlineMatch[1]}${inner}${inlineMatch[3]}`;
+      const inlineStart = line.match(/^([ \t]*env[ \t]*=[ \t]*\{)/);
+      if (inlineStart) {
+        let depth = 1;
+        let inBasic = false;
+        let inLiteral = false;
+        let esc = false;
+        let closeIdx = -1;
+        for (let i = inlineStart[0].length; i < line.length; i += 1) {
+          const ch = line[i];
+          if (inBasic) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inBasic = false;
+            continue;
+          }
+          if (inLiteral) {
+            if (ch === "'") inLiteral = false;
+            continue;
+          }
+          if (ch === '"') {
+            inBasic = true;
+          } else if (ch === "'") {
+            inLiteral = true;
+          } else if (ch === '#') {
+            break;
+          } else if (ch === '{') {
+            depth += 1;
+          } else if (ch === '}') {
+            depth -= 1;
+            if (depth === 0) {
+              closeIdx = i;
+              break;
+            }
+          }
+        }
+        if (closeIdx >= 0) {
+          const suffix = line.slice(closeIdx);
+          if (/^\}[ \t]*(?:#.*)?$/.test(suffix)) {
+            const inner = line.slice(inlineStart[0].length, closeIdx).replace(
+              /([A-Za-z0-9_-]+|"[^"]+"|'[^']+')([ \t]*=[ \t]*)("(?:\\.|[^"\\])*"|'[^']*'|[^,}]+)/g,
+              (full, rawKey, eq) => {
+                const unquoted = rawKey.replace(/^["']|["']$/g, '');
+                if (isPreviewVisibleEnvKey(unquoted)) return full;
+                return `${rawKey}${eq}"[redacted]"`;
+              },
+            );
+            return `${inlineStart[0]}${inner}${suffix}`;
+          }
+        }
       }
       const dottedMatch = line.match(
         /^([ \t]*env[ \t]*\.[ \t]*([A-Za-z0-9_-]+|"[^"]+"|'[^']+')[ \t]*=[ \t]*)(.+)$/,
@@ -777,4 +815,4 @@ async function runAsync(argv = process.argv.slice(2)) {
   return 0;
 }
 
-module.exports = { run, detectAll, resolveHome, formatEntryPreview };
+module.exports = { run, detectAll, resolveHome, formatEntryPreview, redactTomlPreviewBlock };

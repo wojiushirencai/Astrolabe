@@ -44,7 +44,9 @@ function stripJsonc(raw) {
 }
 
 function parseJsonc(raw) {
-  return JSON.parse(stripJsonc(raw.replace(/^\uFEFF/, '')));
+  const stripped = stripJsonc(raw.replace(/^\uFEFF/, ''));
+  if (stripped.trim() === '') return {};
+  return JSON.parse(stripped);
 }
 
 function findMatchingBrace(text, openIdx) {

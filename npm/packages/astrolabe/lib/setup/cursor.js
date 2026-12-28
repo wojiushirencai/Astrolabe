@@ -893,7 +893,10 @@ function removeAstrolabeFromDisabled(
   if (!existsFn(filePath)) {
     return { filePath, skipped: true, changed: false, doc: null };
   }
-  const raw = fs.readFileSync(filePath, 'utf8').replace(/^﻿/, '');
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  if (raw.trim() === '') {
+    return { filePath, skipped: true, changed: false, doc: null };
+  }
   const parsed = JSON.parse(raw);
   if (!Array.isArray(parsed)) {
     throw new Error(`${filePath} must contain a JSON array`);
