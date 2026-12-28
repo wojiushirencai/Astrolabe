@@ -1011,7 +1011,14 @@ mod tests {
             assert!(claude_first.contains(tool), "claude-code missing {tool}");
         }
 
-        for ctx in ["default", "codex", "cursor", "readonly", "antigravity", "unknown-client"] {
+        for ctx in [
+            "default",
+            "codex",
+            "cursor",
+            "readonly",
+            "antigravity",
+            "unknown-client",
+        ] {
             let first = connection_instructions(ctx, root);
             let second = connection_instructions(ctx, root);
             assert_eq!(
@@ -1287,7 +1294,10 @@ mod tests {
             assert!(l1.contains("unattached (on-demand) mode"), "{ctx}: {l1}");
             assert!(l1.contains(reason), "{ctx}: {l1}");
             assert!(l1.contains("Pass index_root"), "{ctx}: {l1}");
-            assert!(l1.contains("No default index_root is active"), "{ctx}: {l1}");
+            assert!(
+                l1.contains("No default index_root is active"),
+                "{ctx}: {l1}"
+            );
             assert!(!l1.contains("index_root: "), "{ctx}: {l1}");
             assert!(!l1.contains("cd into"), "{ctx}: {l1}");
             assert!(

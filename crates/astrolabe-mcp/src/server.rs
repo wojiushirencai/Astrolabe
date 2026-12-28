@@ -7488,9 +7488,7 @@ impl ServerHandler for AstrolabeServer {
             crate::instructions::unattached_instructions(&ctx.name, &self.root, reason)
         } else {
             crate::instructions::connection_instructions_for_workspace(
-                &ctx.name,
-                &self.root,
-                children,
+                &ctx.name, &self.root, children,
             )
         };
         server_config_with_instructions(instructions)
@@ -15862,10 +15860,8 @@ mod mcp_routing_tests {
         }
 
         for non_cc in ["default", "cursor", "codex", "readonly"] {
-            let mut server = AstrolabeServer::with_context(
-                dir.clone(),
-                ClientContext::builtin(non_cc).unwrap(),
-            );
+            let mut server =
+                AstrolabeServer::with_context(dir.clone(), ClientContext::builtin(non_cc).unwrap());
             server.always_load = None;
             for tool in server.listed_tools() {
                 assert!(
@@ -15915,44 +15911,35 @@ mod mcp_routing_tests {
         assert!(!server.explicit_context);
         assert_eq!(server.effective_context().name, "default");
         assert!(!server.effective_structured_output());
-        assert!(
-            !server
-                .get_info()
-                .instructions
-                .unwrap_or_default()
-                .contains("ToolSearch")
-        );
+        assert!(!server
+            .get_info()
+            .instructions
+            .unwrap_or_default()
+            .contains("ToolSearch"));
         assert!(server.listed_tools().iter().all(|t| t.meta.is_none()));
 
         // Detected claude-code switches instructions + enables anthropic/alwaysLoad, stays text-only.
         *server.detected_context.lock().unwrap() = ClientContext::from_client_info("claude-code");
         assert_eq!(server.effective_context().name, "claude-code");
         assert!(!server.effective_structured_output());
-        assert!(
-            server
-                .get_info()
-                .instructions
-                .unwrap_or_default()
-                .contains("ToolSearch")
-        );
+        assert!(server
+            .get_info()
+            .instructions
+            .unwrap_or_default()
+            .contains("ToolSearch"));
         assert!(server.listed_tools().iter().all(|t| {
-            t.meta
-                .as_ref()
-                .and_then(|m| m.get("anthropic/alwaysLoad"))
-                == Some(&Value::Bool(true))
+            t.meta.as_ref().and_then(|m| m.get("anthropic/alwaysLoad")) == Some(&Value::Bool(true))
         }));
 
         // Detected cursor switches instructions + enables structured_output dynamically.
         *server.detected_context.lock().unwrap() = ClientContext::from_client_info("cursor-vscode");
         assert_eq!(server.effective_context().name, "cursor");
         assert!(server.effective_structured_output());
-        assert!(
-            server
-                .get_info()
-                .instructions
-                .unwrap_or_default()
-                .contains("astrolabe-find_symbol")
-        );
+        assert!(server
+            .get_info()
+            .instructions
+            .unwrap_or_default()
+            .contains("astrolabe-find_symbol"));
         assert!(server.listed_tools().iter().all(|t| t.meta.is_none()));
 
         // Detected codex omits ToolSearch + alwaysLoad, enables structured_output, and applies OpenAI schema sanitization.
@@ -15981,29 +15968,23 @@ mod mcp_routing_tests {
             ClientContext::from_client_info("codex-mcp-client");
         assert_eq!(locked_default.effective_context().name, "default");
         assert!(!locked_default.effective_structured_output());
-        assert!(
-            !locked_default
-                .get_info()
-                .instructions
-                .unwrap_or_default()
-                .contains("ToolSearch")
-        );
+        assert!(!locked_default
+            .get_info()
+            .instructions
+            .unwrap_or_default()
+            .contains("ToolSearch"));
 
-        let locked_cursor = AstrolabeServer::with_context(
-            dir.clone(),
-            ClientContext::builtin("cursor").unwrap(),
-        );
+        let locked_cursor =
+            AstrolabeServer::with_context(dir.clone(), ClientContext::builtin("cursor").unwrap());
         assert!(locked_cursor.explicit_context);
         *locked_cursor.detected_context.lock().unwrap() =
             ClientContext::from_client_info("claude-code");
         assert_eq!(locked_cursor.effective_context().name, "cursor");
-        assert!(
-            locked_cursor
-                .get_info()
-                .instructions
-                .unwrap_or_default()
-                .contains("astrolabe-find_symbol")
-        );
+        assert!(locked_cursor
+            .get_info()
+            .instructions
+            .unwrap_or_default()
+            .contains("astrolabe-find_symbol"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -17410,14 +17391,21 @@ mod mcp_routing_tests {
             },
             ..crate::knobs::McpKnobs::default()
         };
-        let mut server =
-            AstrolabeServer::with_unattached_knobs(startup_dir.clone(), reason.clone(), knobs, 8 << 20);
+        let mut server = AstrolabeServer::with_unattached_knobs(
+            startup_dir.clone(),
+            reason.clone(),
+            knobs,
+            8 << 20,
+        );
         server.set_structured_output(false);
         assert!(server.primary.is_dormant());
         server.start_indexing();
 
         let instructions = server.get_info().instructions.unwrap_or_default();
-        assert!(instructions.contains("unattached (on-demand) mode"), "{instructions}");
+        assert!(
+            instructions.contains("unattached (on-demand) mode"),
+            "{instructions}"
+        );
         assert!(instructions.contains(&reason), "{instructions}");
         assert!(!instructions.contains("index_root: "), "{instructions}");
         let temp_disp = astrolabe_core::paths::display_path(&std::env::temp_dir());
@@ -17537,7 +17525,11 @@ mod mcp_routing_tests {
             ),
         ];
         for (name, res) in omitted_calls {
-            assert_eq!(res.is_error, Some(true), "{name} should error without index_root");
+            assert_eq!(
+                res.is_error,
+                Some(true),
+                "{name} should error without index_root"
+            );
             let body = text(&res);
             assert!(
                 body.contains("unattached (on-demand) mode"),
@@ -17593,7 +17585,10 @@ mod mcp_routing_tests {
                 path_filter: None,
             }))
         });
-        assert!(ctx.starts_with(&format!("index_root: {repo_disp}")), "{ctx}");
+        assert!(
+            ctx.starts_with(&format!("index_root: {repo_disp}")),
+            "{ctx}"
+        );
         assert!(ctx.contains("src/lib.rs"), "{ctx}");
 
         let sym = until_ready(|| {
@@ -17612,7 +17607,10 @@ mod mcp_routing_tests {
                 agent_id: None,
             }))
         });
-        assert!(sym.starts_with(&format!("index_root: {repo_disp}")), "{sym}");
+        assert!(
+            sym.starts_with(&format!("index_root: {repo_disp}")),
+            "{sym}"
+        );
         assert!(sym.contains("unattached_marker"), "{sym}");
 
         let search = until_ready(|| {
@@ -17939,8 +17937,16 @@ mod mcp_routing_tests {
                 2,
                 "each index_root must maintain its own drift key: {gens:?}"
             );
-            let a_canon = repo_a.canonicalize().unwrap().to_string_lossy().into_owned();
-            let b_canon = repo_b.canonicalize().unwrap().to_string_lossy().into_owned();
+            let a_canon = repo_a
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let b_canon = repo_b
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             assert!(
                 gens.contains_key(&format!("{a_canon}|{task}|")),
                 "missing repo_a drift key in {gens:?}"

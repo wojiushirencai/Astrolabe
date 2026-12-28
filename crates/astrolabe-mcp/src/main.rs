@@ -159,11 +159,16 @@ async fn main() -> anyhow::Result<()> {
     };
     let limit = max_root_files_from_env();
     let allow_non_git = allow_non_git_root_from_env();
-    let mut server =
-        match build_server(&requested, context.clone(), explicit_context, limit, allow_non_git) {
-            Ok(server) => server,
-            Err(failure) => return serve_startup_failure(failure, context, explicit_context).await,
-        };
+    let mut server = match build_server(
+        &requested,
+        context.clone(),
+        explicit_context,
+        limit,
+        allow_non_git,
+    ) {
+        Ok(server) => server,
+        Err(failure) => return serve_startup_failure(failure, context, explicit_context).await,
+    };
     // Indexing is spawn_blocking, so it never stalls stdio. Start it before the
     // accept loop so handshake-less clients can call tools as soon as the graph
     // is ready rather than waiting for a handshake that may never arrive.

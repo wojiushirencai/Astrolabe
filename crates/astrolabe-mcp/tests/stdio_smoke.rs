@@ -341,7 +341,8 @@ fn stdio_startup_failure_is_reported_as_tool_error() {
     assert!(!instructions.contains("index_root:"), "{instructions}");
     assert!(!instructions.contains("module root at"), "{instructions}");
     assert!(
-        instructions.starts_with("Astrolabe failed to start; no index was built:\nnot a directory:"),
+        instructions
+            .starts_with("Astrolabe failed to start; no index was built:\nnot a directory:"),
         "{instructions}"
     );
 
@@ -771,9 +772,7 @@ fn stdio_initialize_client_info_auto_detects_context() {
             None,
             "{client_name}: initialize failed: {init}"
         );
-        let instructions = init["result"]["instructions"]
-            .as_str()
-            .unwrap_or_default();
+        let instructions = init["result"]["instructions"].as_str().unwrap_or_default();
         assert_eq!(
             instructions.contains("ToolSearch"),
             case.expect_toolsearch,
@@ -833,7 +832,10 @@ fn stdio_initialize_client_info_auto_detects_context() {
                 .and_then(Value::as_object)
                 .unwrap_or_else(|| panic!("{client_name}: expected structuredContent: {call}"));
             assert!(obj.get("root").is_some(), "{client_name}: {call}");
-            assert!(obj.get("text").and_then(Value::as_str).is_some(), "{client_name}: {call}");
+            assert!(
+                obj.get("text").and_then(Value::as_str).is_some(),
+                "{client_name}: {call}"
+            );
         } else {
             assert!(
                 structured.is_none() || structured == Some(&Value::Null),

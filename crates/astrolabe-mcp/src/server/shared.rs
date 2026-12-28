@@ -144,9 +144,7 @@ impl AstrolabeServer {
 
     /// "indexing repository", except for a follower (it indexes nothing).
     fn log_indexing(&self) {
-        if self.dispatch.is_none()
-            && self.unattached_reason.is_none()
-            && !self.is_shared_follower()
+        if self.dispatch.is_none() && self.unattached_reason.is_none() && !self.is_shared_follower()
         {
             tracing::info!(
                 root = %self.root.display(),

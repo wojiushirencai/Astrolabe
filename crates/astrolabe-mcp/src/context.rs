@@ -503,7 +503,14 @@ excluded_tools:
 
     #[test]
     fn from_client_info_matches_known_clients_case_insensitively() {
-        for name in ["claude-code", "Claude-Code", "CLAUDE-CODE", "claude code", "Claude Code", "  Claude-Code  "] {
+        for name in [
+            "claude-code",
+            "Claude-Code",
+            "CLAUDE-CODE",
+            "claude code",
+            "Claude Code",
+            "  Claude-Code  ",
+        ] {
             let ctx = ClientContext::from_client_info(name).expect(name);
             assert_eq!(ctx.name, "claude-code", "{name}");
         }

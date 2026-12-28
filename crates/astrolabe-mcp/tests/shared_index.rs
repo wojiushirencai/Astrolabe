@@ -503,7 +503,11 @@ fn follower_initialize_propagates_detected_context_to_leader() {
     // Handover: when leader exits and another follower reconnects or this
     // follower promotes, the updated context is preserved across handover.
     let mut f2 = Session::spawn(&fx, "f_codex", &[]);
-    assert!(f2.wait_log(FOLLOWER, Duration::from_secs(5)), "{}", f2.log());
+    assert!(
+        f2.wait_log(FOLLOWER, Duration::from_secs(5)),
+        "{}",
+        f2.log()
+    );
     let f2_init = f2.rpc(
         "initialize",
         json!({
