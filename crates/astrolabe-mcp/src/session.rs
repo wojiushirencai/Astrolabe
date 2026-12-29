@@ -83,7 +83,31 @@ pub(crate) struct DiscoveryState {
     /// existed when the query arrived.
     last_started: Option<Instant>,
     last_overflow: Option<usize>,
+    /// When the last discovery walk finished (any outcome). Queries that
+    /// arrive within [`DISCOVERY_INTERVAL`] of it reuse its outcome instead
+    /// of walking the tree again.
+    last_completed: Option<Instant>,
+    /// Minimum gap between two discovery walks. [`DISCOVERY_INTERVAL`] by
+    /// default; tests shorten or stretch it.
+    interval: Duration,
+    /// Discovery walks actually performed (tests).
+    #[cfg(test)]
+    walks: usize,
 }
+
+/// Minimum gap between two query-time discovery walks.
+///
+/// Discovery is a backstop for create events the watcher missed, and one
+/// walk visits every directory of the repository, so running it on every
+/// freshness barrier made each query pay for a full tree walk (twice per
+/// `find_symbol`, which runs the barrier in `guarded` and again in
+/// `with_fresh_index`). [`FRESH_WINDOW`] is the age up to which the barrier
+/// already trusts the watcher's watermark without re-verifying it, so a
+/// missed file becoming visible within that same window keeps discovery
+/// inside the freshness bound the barrier already accepts. The boundary
+/// `since` only moves when a walk completes, so a skipped walk loses
+/// nothing: the next walk still covers everything since the last one.
+const DISCOVERY_INTERVAL: Duration = FRESH_WINDOW;
 
 impl Default for DiscoveryState {
     fn default() -> Self {
@@ -91,6 +115,10 @@ impl Default for DiscoveryState {
             since: SystemTime::now(),
             last_started: None,
             last_overflow: None,
+            last_completed: None,
+            interval: DISCOVERY_INTERVAL,
+            #[cfg(test)]
+            walks: 0,
         }
     }
 }
@@ -1419,14 +1447,25 @@ fn discover_new_paths(session: &RootSession) -> Discovery {
     // concurrent query answer from an index the other walk had not updated
     // yet, and report it fresh.
     let mut guard = session.discovery.lock_or_recover();
-    if guard
+    let reuse_in_flight_walk = guard
         .last_started
-        .is_some_and(|started| started >= requested)
-    {
+        .is_some_and(|started| started >= requested);
+    // Throttle: a walk finished less than `interval` ago already covered
+    // everything up to its own start, and `since` still points there, so the
+    // next walk picks up anything created meanwhile. The second barrier of
+    // the same tool call lands here too.
+    let reuse_recent_walk = guard
+        .last_completed
+        .is_some_and(|completed| completed.elapsed() < guard.interval);
+    if reuse_in_flight_walk || reuse_recent_walk {
         return match guard.last_overflow {
             Some(found) => Discovery::Overflow(found),
             None => Discovery::Nothing,
         };
+    }
+    #[cfg(test)]
+    {
+        guard.walks += 1;
     }
     // Paths the watcher already reported belong to the barrier's own repair
     // (or stay pending for the next call when a delta arrived during a
@@ -1460,12 +1499,14 @@ fn discover_new_paths(session: &RootSession) -> Discovery {
         Ok(found) => {
             guard.since = walk_started_wall;
             guard.last_overflow = None;
+            guard.last_completed = Some(Instant::now());
             found
         }
         Err(overflow) => {
             // Keep `since`: the overflowed files must still be candidates
             // until the background rebuild has indexed them.
             guard.last_overflow = Some(overflow.found);
+            guard.last_completed = Some(Instant::now());
             return Discovery::Overflow(overflow.found);
         }
     };
@@ -2721,6 +2762,82 @@ mod tests {
             "build output must not trigger discovery overflow"
         );
         assert!(!has_symbol(&session, "Generated0"));
+        session.teardown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn discovery_walks(session: &RootSession) -> usize {
+        session.discovery.lock().unwrap().walks
+    }
+
+    #[test]
+    fn repeated_queries_within_the_interval_do_not_rewalk_and_the_next_walk_finds_missed_files() {
+        let dir = unique_temp_dir();
+        std::fs::write(dir.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        // watch_mode None: discovery is the only freshness path, and it is
+        // throttled the same way as with a healthy events watcher.
+        let session = ready_session(&dir);
+        session.discovery.lock().unwrap().interval = Duration::from_secs(3600);
+
+        assert_eq!(barrier_note(&session), None);
+        assert_eq!(discovery_walks(&session), 1, "the first query walks");
+        // `find_symbol` runs the barrier twice (`guarded`, then
+        // `with_fresh_index`); neither that nor later queries re-walk.
+        for _ in 0..20 {
+            assert_eq!(barrier_note(&session), None);
+        }
+        assert_eq!(
+            discovery_walks(&session),
+            1,
+            "queries within the interval must reuse the last walk"
+        );
+
+        // A file no event announced, created after that walk.
+        std::fs::write(dir.join("b.py"), "def beta():\n    return 2\n").unwrap();
+        assert_eq!(barrier_note(&session), None);
+        assert_eq!(discovery_walks(&session), 1);
+        assert!(
+            !has_symbol(&session, "beta"),
+            "within the interval the missed file waits for the next walk"
+        );
+
+        // Interval elapsed: the next walk still starts from the previous
+        // walk's boundary, so the file created in between is found.
+        session.discovery.lock().unwrap().interval = Duration::ZERO;
+        assert_eq!(barrier_note(&session), None);
+        assert_eq!(discovery_walks(&session), 2);
+        assert!(
+            has_symbol(&session, "beta"),
+            "the next walk must cover changes since the last completed walk"
+        );
+        session.teardown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn throttled_discovery_keeps_reporting_an_overflow_until_the_next_walk() {
+        let dir = unique_temp_dir();
+        std::fs::write(dir.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        let knobs = McpKnobs {
+            watch_mode: None,
+            barrier_max: 1,
+            parse_cache_bytes: DEFAULT_PARSE_CACHE_BYTES,
+            ..McpKnobs::default()
+        };
+        let session = RootSession::new(dir.clone(), knobs, 8 * 1024 * 1024);
+        let persist = crate::reindex::refresh_leader(&session.indexer_lock, &session.root);
+        let cold = build_index(&session.root, persist, session.knobs.parse_cache_bytes);
+        assert!(matches!(cold, IndexState::Ready(_)));
+        *session.state.write().unwrap() = cold;
+        session.discovery.lock().unwrap().interval = Duration::from_secs(3600);
+
+        std::fs::write(dir.join("b.py"), "def beta():\n    return 2\n").unwrap();
+        std::fs::write(dir.join("c.py"), "def gamma():\n    return 3\n").unwrap();
+        let note = barrier_note(&session).expect("overflow must be reported");
+        assert!(note.contains("appeared on disk"), "{note}");
+        let note = barrier_note(&session).expect("a skipped walk must not hide the overflow");
+        assert!(note.contains("appeared on disk"), "{note}");
+        assert_eq!(discovery_walks(&session), 1);
         session.teardown();
         let _ = std::fs::remove_dir_all(&dir);
     }
