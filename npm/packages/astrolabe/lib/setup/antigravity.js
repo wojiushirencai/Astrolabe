@@ -85,6 +85,7 @@ function antigravityServerEntry(
     timeoutSeconds = DEFAULT_TIMEOUT_SECONDS,
     cwd = null,
     toolNames = [],
+    env = null,
   } = {},
 ) {
   const entry = {
@@ -94,6 +95,9 @@ function antigravityServerEntry(
   };
   if (cwd) {
     entry.cwd = cwd;
+  }
+  if (env && typeof env === 'object' && !Array.isArray(env) && Object.keys(env).length > 0) {
+    entry.env = { ...env };
   }
   if (alwaysLoad !== false && Array.isArray(toolNames) && toolNames.length > 0) {
     const tools = {};
@@ -110,6 +114,7 @@ function hasLegacyAntigravityEntry(home, { existsFn = fs.existsSync } = {}) {
   if (!existsFn(legacyPath)) return null;
   try {
     const raw = fs.readFileSync(legacyPath, 'utf8').replace(/^\uFEFF/, '');
+    if (raw.trim() === '') return null;
     const doc = JSON.parse(raw);
     if (
       doc &&

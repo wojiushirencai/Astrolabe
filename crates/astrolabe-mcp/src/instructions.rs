@@ -17,11 +17,35 @@ const SINGLE_REPO_INDEX_RULE: &str =
     "- The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.";
 const MULTI_PROJECT_INDEX_RULE: &str =
     "- Single-child results report index_root as that child repo; cross-child search_code reports index_root as the workspace parent with <sub-repo>/<rel> paths. Pass index_root only for a git repo outside this workspace (never pass the multi-project parent directory).";
+const UNATTACHED_INDEX_RULE: &str =
+    "- No default index_root is active; pass index_root (absolute path to a git repository or directory with .astrolabe/project.yml) on every tool call. Up to 3 repositories stay resident at once.";
 
 /// Shared Cursor L1 guidance. `astrolabe setup --scope=project` renders the
 /// same file into the project's `.cursor/rules/astrolabe.mdc`, so the MCP
 /// instructions and the Cursor rule never drift into two hand-maintained copies.
 const CURSOR_L1_TEMPLATE: &str = include_str!("../contexts/cursor-l1.md");
+
+const CLAUDE_CODE_TOOLSEARCH_BLOCK: &str = "\
+If Astrolabe tools are deferred, load all 7 in ONE ToolSearch call before Grep/Read (keeps prompt cache stable):\n\
+select:mcp__astrolabe__resolve_contx,mcp__astrolabe__search_code,mcp__astrolabe__find_symbol,mcp__astrolabe__find_refs,mcp__astrolabe__goto_def,mcp__astrolabe__get_diag,mcp__astrolabe__get_lang";
+
+const COMMON_L1_BODY: &str = "\
+Route by intent (1 Astrolabe call replaces multi-turn Grep + Read):\n\
+- Unfamiliar area / multi-file task -> resolve_contx (import-graph ranked files & symbols)\n\
+- Symbol definition, signature, body, or file outline (query=\"*\" + path_filter) -> find_symbol (returns bodies without full-file Read)\n\
+- Callers, usages, interface implementors, or rename checklist (dry_run_rename) -> find_refs (scope-aware; prefer over Grep for renames/refactors)\n\
+- Jump from a call/use site to its exact definition -> goto_def\n\
+- Literal/regex text search or counts (aggregate=top|dir|file, optional skip_comments/exclude; no scripts) -> search_code\n\
+- File syntax/type check ONLY when you cannot run build/tests -> get_diag (skip if build/tests pass, e.g. go test, cargo test)\n\
+- Check indexed languages, LSP readiness, or parse errors -> get_lang\n\n\
+Use built-in tools directly when appropriate:\n\
+- Read / Edit / Write: right before editing a known target file (host requires Read before Edit), for config/docs (Markdown, JSON, YAML, TOML), or for unindexed languages (empty search_code/find_symbol does not cover them — check get_lang).\n\
+- Grep / Glob: for unindexed file types or filename pattern matching.\n\n\
+Rules:\n\
+- When the last line says “Fully listed”, the listing is complete — answer from it; do not re-check with grep or re-query with other words.\n\
+- The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.\n\
+- scoped comes from the import graph; syntactic from name matching.\n\
+- When a language server is missing, precise tools say so and suggest alternatives — do not install one yourself (see get_lang).";
 
 /// Format up to `max_listed` child repository directory names joined by `", "`,
 /// appending `" and N more"` when `children.len() > max_listed`.
@@ -75,6 +99,63 @@ pub fn connection_instructions(context_name: &str, root: &Path) -> String {
     connection_instructions_for_workspace(context_name, root, &[])
 }
 
+fn base_connection_instructions(context_name: &str, root_disp: &str) -> String {
+    // Cursor's built-in tools outrank MCP instructions, so Cursor gets the
+    // shared L1 file (setup --scope=project renders it into .cursor/rules).
+    // Claude Code adds its one-shot ToolSearch batch-load block; every other
+    // context (`default`, `codex`, `readonly`, unknown clients) stays strictly
+    // client-agnostic with the 7 canonical short tool names.
+    if context_name == "cursor" {
+        CURSOR_L1_TEMPLATE
+            .replace("{{INDEX_ROOT}}", root_disp)
+            .trim_end()
+            .to_string()
+    } else if context_name == "claude-code" {
+        format!(
+            "Astrolabe provides indexed, symbol-aware code navigation for index_root: {root_disp} (all 7 tools are read-only — batch independent calls in parallel in one turn).\n\n\
+             {CLAUDE_CODE_TOOLSEARCH_BLOCK}\n\n\
+             {COMMON_L1_BODY}"
+        )
+    } else {
+        format!(
+            "Astrolabe provides indexed, symbol-aware code navigation for index_root: {root_disp} (all 7 tools are read-only — batch independent calls in parallel in one turn).\n\n\
+             {COMMON_L1_BODY}"
+        )
+    }
+}
+
+/// L1 `instructions` when the server starts in unattached (on-demand) mode
+/// because the startup directory was not directly indexable (`TooLarge` /
+/// `NotGit`). Never runs `go_layout_hint` on the unindexed startup directory
+/// and never reports a synthetic `index_root:` header.
+pub fn unattached_instructions(context_name: &str, startup_root: &Path, reason: &str) -> String {
+    let root_disp = astrolabe_core::paths::display_path(startup_root);
+    let base = base_connection_instructions(context_name, &root_disp);
+    let reason = reason.trim();
+    let suffix = if reason.ends_with('.') { "" } else { "." };
+    let header = format!(
+        "Astrolabe is running in unattached (on-demand) mode: {reason}{suffix}\n\
+         Pass index_root (absolute path to a git repository or directory with .astrolabe/project.yml) on every tool call (all 7 tools are read-only — batch independent calls in parallel in one turn)."
+    );
+    let rest = base.split_once("\n\n").map(|(_, tail)| tail).unwrap_or("");
+    let updated_rest = rest.replace(SINGLE_REPO_INDEX_RULE, UNATTACHED_INDEX_RULE);
+    if updated_rest.is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{updated_rest}")
+    }
+}
+
+/// L1 `instructions` for hard startup failures (`StartupFailedServer`), such
+/// as invalid CLI flags or a nonexistent path. Never exposes `temp_dir()`.
+pub fn startup_failed_instructions(message: &str) -> String {
+    format!(
+        "Astrolabe failed to start; no index was built:\n\
+         {message}\n\
+         Fix the startup configuration (invalid flag or missing directory) and restart the MCP server."
+    )
+}
+
 /// Workspace-aware L1 `instructions`. When `children` is empty, single-repo
 /// output is byte-for-byte identical to [`connection_instructions`]; when
 /// non-empty (multi-project dispatcher mode), replaces the single-root header
@@ -86,37 +167,7 @@ pub fn connection_instructions_for_workspace(
     children: &[PathBuf],
 ) -> String {
     let root_disp = astrolabe_core::paths::display_path(root);
-    // Cursor's built-in tools outrank MCP instructions, so Cursor gets the
-    // shared L1 file (setup --scope=project renders it into .cursor/rules).
-    // Every other context keeps the original text.
-    let mut text = if context_name == "cursor" {
-        CURSOR_L1_TEMPLATE
-            .replace("{{INDEX_ROOT}}", &root_disp)
-            .trim_end()
-            .to_string()
-    } else {
-        format!(
-            "Astrolabe provides indexed, symbol-aware code navigation for index_root: {root_disp} (all 7 tools are read-only — batch independent calls in parallel in one turn).\n\n\
-             If Astrolabe tools are deferred, load all 7 in ONE ToolSearch call before Grep/Read (keeps prompt cache stable):\n\
-             select:mcp__astrolabe__resolve_contx,mcp__astrolabe__search_code,mcp__astrolabe__find_symbol,mcp__astrolabe__find_refs,mcp__astrolabe__goto_def,mcp__astrolabe__get_diag,mcp__astrolabe__get_lang\n\n\
-             Route by intent (1 Astrolabe call replaces multi-turn Grep + Read):\n\
-             - Unfamiliar area / multi-file task -> resolve_contx (import-graph ranked files & symbols)\n\
-             - Symbol definition, signature, body, or file outline (query=\"*\" + path_filter) -> find_symbol (returns bodies without full-file Read)\n\
-             - Callers, usages, interface implementors, or rename checklist (dry_run_rename) -> find_refs (scope-aware; prefer over Grep for renames/refactors)\n\
-             - Jump from a call/use site to its exact definition -> goto_def\n\
-             - Literal/regex text search or counts (aggregate=top|dir|file, optional skip_comments/exclude; no scripts) -> search_code\n\
-             - File syntax/type check ONLY when you cannot run build/tests -> get_diag (skip if build/tests pass, e.g. go test, cargo test)\n\
-             - Check indexed languages, LSP readiness, or parse errors -> get_lang\n\n\
-             Use built-in tools directly when appropriate:\n\
-             - Read / Edit / Write: right before editing a known target file (host requires Read before Edit), for config/docs (Markdown, JSON, YAML, TOML), or for unindexed languages (empty search_code/find_symbol does not cover them — check get_lang).\n\
-             - Grep / Glob: for unindexed file types or filename pattern matching.\n\n\
-             Rules:\n\
-             - When the last line says “Fully listed”, the listing is complete — answer from it; do not re-check with grep or re-query with other words.\n\
-             - The index_root in results is that path; if it is not the repo you are editing, pass index_root or do not Read those paths.\n\
-             - scoped comes from the import graph; syntactic from name matching.\n\
-             - When a language server is missing, precise tools say so and suggest alternatives — do not install one yourself (see get_lang)."
-        )
-    };
+    let mut text = base_connection_instructions(context_name, &root_disp);
     if !children.is_empty() {
         return apply_multi_project_l1(&text, &root_disp, children);
     }
@@ -941,29 +992,62 @@ mod tests {
             mcp__astrolabe__goto_def,mcp__astrolabe__get_diag,\
             mcp__astrolabe__get_lang";
 
-        for ctx in ["claude-code", "default"] {
+        let claude_first = connection_instructions("claude-code", root);
+        let claude_second = connection_instructions("claude-code", root);
+        assert_eq!(
+            claude_first, claude_second,
+            "claude-code L1 must be deterministic byte-for-byte"
+        );
+        assert!(claude_first.contains(expected_hint), "{claude_first}");
+        for tool in [
+            "mcp__astrolabe__resolve_contx",
+            "mcp__astrolabe__search_code",
+            "mcp__astrolabe__find_symbol",
+            "mcp__astrolabe__find_refs",
+            "mcp__astrolabe__goto_def",
+            "mcp__astrolabe__get_diag",
+            "mcp__astrolabe__get_lang",
+        ] {
+            assert!(claude_first.contains(tool), "claude-code missing {tool}");
+        }
+
+        for ctx in [
+            "default",
+            "codex",
+            "cursor",
+            "readonly",
+            "antigravity",
+            "unknown-client",
+        ] {
             let first = connection_instructions(ctx, root);
             let second = connection_instructions(ctx, root);
             assert_eq!(
                 first, second,
                 "{ctx} L1 must be deterministic byte-for-byte"
             );
-            assert!(first.contains(expected_hint), "{ctx}: {first}");
-            for tool in [
-                "mcp__astrolabe__resolve_contx",
-                "mcp__astrolabe__search_code",
-                "mcp__astrolabe__find_symbol",
-                "mcp__astrolabe__find_refs",
-                "mcp__astrolabe__goto_def",
-                "mcp__astrolabe__get_diag",
-                "mcp__astrolabe__get_lang",
+            assert!(
+                !first.contains("ToolSearch"),
+                "{ctx} must omit Claude Code ToolSearch: {first}"
+            );
+            assert!(
+                !first.contains("mcp__astrolabe__"),
+                "{ctx} must omit Claude Code mcp__astrolabe__ prefix: {first}"
+            );
+            for short_tool in [
+                "resolve_contx",
+                "search_code",
+                "find_symbol",
+                "find_refs",
+                "goto_def",
+                "get_diag",
+                "get_lang",
             ] {
-                assert!(first.contains(tool), "{ctx} missing {tool}");
+                assert!(
+                    first.contains(short_tool),
+                    "{ctx} missing canonical tool {short_tool}: {first}"
+                );
             }
         }
-
-        let cursor = connection_instructions("cursor", root);
-        assert!(!cursor.contains("ToolSearch"), "{cursor}");
     }
 
     #[test]
@@ -1087,10 +1171,16 @@ mod tests {
 
         let claude = connection_instructions_for_workspace("claude-code", root, &children);
         let default = connection_instructions_for_workspace("default", root, &children);
+        let codex = connection_instructions_for_workspace("codex", root, &children);
         let cursor = connection_instructions_for_workspace("cursor", root, &children);
-        assert_eq!(claude, default);
+        assert_ne!(claude, default);
+        assert_eq!(default, codex);
 
-        for (label, text) in [("claude-code", &claude), ("cursor", &cursor)] {
+        for (label, text) in [
+            ("claude-code", &claude),
+            ("default", &default),
+            ("cursor", &cursor),
+        ] {
             assert!(
                 text.starts_with(
                     "Astrolabe is attached to a multi-project workspace at /workspace/multi \
@@ -1139,13 +1229,19 @@ mod tests {
             }
         }
 
-        // Cursor and non-cursor share identical header, multi-project block, and tail.
+        // All contexts share identical header, multi-project block, and tail.
         assert_eq!(claude.lines().next(), cursor.lines().next());
+        assert_eq!(default.lines().next(), cursor.lines().next());
         let (_, claude_tail) = claude.split_once("Route by intent").unwrap();
+        let (_, default_tail) = default.split_once("Route by intent").unwrap();
         let (_, cursor_tail) = cursor.split_once("Route by intent").unwrap();
         assert_eq!(claude_tail, cursor_tail);
+        assert_eq!(default_tail, cursor_tail);
         assert!(cursor.contains("astrolabe-find_symbol"));
         assert!(!cursor.contains("ToolSearch"));
+        assert!(!default.contains("ToolSearch"));
+        assert!(!default.contains("mcp__astrolabe__"));
+        assert!(!default.contains("astrolabe-find_symbol"));
         assert!(claude.contains("ToolSearch"));
     }
 
@@ -1183,5 +1279,139 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unattached_instructions_omit_synthetic_index_root_and_go_hint() {
+        let d = tmp_repo(
+            "unattached-l1",
+            &[("svc/a/go.mod", "module example.com/a\n\ngo 1.22\n")],
+        );
+        let reason = "startup directory / has more than 20000 files (limit 20000)";
+
+        for ctx in ["default", "claude-code", "cursor", "codex"] {
+            let l1 = unattached_instructions(ctx, &d, reason);
+            assert!(l1.contains("unattached (on-demand) mode"), "{ctx}: {l1}");
+            assert!(l1.contains(reason), "{ctx}: {l1}");
+            assert!(l1.contains("Pass index_root"), "{ctx}: {l1}");
+            assert!(
+                l1.contains("No default index_root is active"),
+                "{ctx}: {l1}"
+            );
+            assert!(!l1.contains("index_root: "), "{ctx}: {l1}");
+            assert!(!l1.contains("cd into"), "{ctx}: {l1}");
+            assert!(
+                !l1.contains("module root at"),
+                "{ctx} unattached mode must skip go_layout_hint: {l1}"
+            );
+            assert!(
+                !l1.contains(SINGLE_REPO_INDEX_RULE),
+                "{ctx} must replace single-repo rule: {l1}"
+            );
+            assert!(l1.contains("Route by intent"), "{ctx}: {l1}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn l1_matrix_scopes_client_specific_blocks_and_mode_invariants() {
+        let d = tmp_repo(
+            "l1_matrix",
+            &[("svc/a/go.mod", "module example.com/a\n\ngo 1.22\n")],
+        );
+        let children = vec![d.join("alpha"), d.join("beta")];
+        let reason = format!(
+            "startup directory {} is not inside a git repository or .astrolabe/project.yml project",
+            astrolabe_core::paths::display_path(&d)
+        );
+        let short_tools = [
+            "resolve_contx",
+            "search_code",
+            "find_symbol",
+            "find_refs",
+            "goto_def",
+            "get_diag",
+            "get_lang",
+        ];
+
+        for ctx in ["default", "claude-code", "cursor", "codex"] {
+            let single = connection_instructions(ctx, &d);
+            let multi = connection_instructions_for_workspace(ctx, &d, &children);
+            let unattached = unattached_instructions(ctx, &d, &reason);
+
+            for (mode, text) in [
+                ("single", &single),
+                ("multi", &multi),
+                ("unattached", &unattached),
+            ] {
+                let expect_toolsearch = ctx == "claude-code";
+                assert_eq!(
+                    text.contains("ToolSearch"),
+                    expect_toolsearch,
+                    "{ctx}/{mode}: ToolSearch presence mismatch: {text}"
+                );
+                assert_eq!(
+                    text.contains("mcp__astrolabe__"),
+                    expect_toolsearch,
+                    "{ctx}/{mode}: mcp__astrolabe__ presence mismatch: {text}"
+                );
+                let expect_cursor_prefix = ctx == "cursor";
+                assert_eq!(
+                    text.contains("astrolabe-find_symbol"),
+                    expect_cursor_prefix,
+                    "{ctx}/{mode}: astrolabe-find_symbol presence mismatch: {text}"
+                );
+                for tool in short_tools {
+                    assert!(
+                        text.contains(tool),
+                        "{ctx}/{mode}: missing tool `{tool}`: {text}"
+                    );
+                }
+            }
+
+            assert!(single.contains("index_root: "), "{ctx}/single: {single}");
+            assert!(
+                single.contains("module root at svc/a/"),
+                "{ctx}/single: {single}"
+            );
+            assert!(
+                single.contains(SINGLE_REPO_INDEX_RULE),
+                "{ctx}/single: {single}"
+            );
+
+            assert!(!multi.contains("index_root: "), "{ctx}/multi: {multi}");
+            assert!(!multi.contains("module root at"), "{ctx}/multi: {multi}");
+            assert!(
+                multi.contains(MULTI_PROJECT_INDEX_RULE),
+                "{ctx}/multi: {multi}"
+            );
+
+            assert!(
+                !unattached.contains("index_root: "),
+                "{ctx}/unattached: {unattached}"
+            );
+            assert!(
+                !unattached.contains("module root at"),
+                "{ctx}/unattached: {unattached}"
+            );
+            assert!(
+                !unattached.contains("cd into"),
+                "{ctx}/unattached: {unattached}"
+            );
+            assert!(
+                unattached.contains(UNATTACHED_INDEX_RULE),
+                "{ctx}/unattached: {unattached}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn startup_failed_instructions_explain_failure_without_index_root() {
+        let msg = "not a directory: /no/such/path";
+        let text = startup_failed_instructions(msg);
+        assert!(text.contains("failed to start"), "{text}");
+        assert!(text.contains(msg), "{text}");
+        assert!(!text.contains("index_root:"), "{text}");
     }
 }

@@ -53,6 +53,7 @@ pub enum Launch {
     Run {
         requested_root: PathBuf,
         context: ClientContext,
+        explicit_context: bool,
     },
 }
 
@@ -147,7 +148,16 @@ where
         i += 1;
     }
 
-    let name = resolve_context_name(context_cli.as_deref(), env_context.as_deref());
+    let cli_ctx = context_cli
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let env_ctx = env_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_context = cli_ctx.is_some() || env_ctx.is_some();
+    let name = resolve_context_name(cli_ctx, env_ctx);
     let context = ClientContext::load(name)?;
 
     // Empty ASTROLABE_ROOT (set-but-blank) is treated like unset → `.`.
@@ -161,6 +171,7 @@ where
     Ok(Launch::Run {
         requested_root,
         context,
+        explicit_context,
     })
 }
 
@@ -282,10 +293,12 @@ mod tests {
             Launch::Run {
                 context,
                 requested_root,
+                explicit_context,
             } => {
                 assert_eq!(context.name, "cursor");
                 assert_eq!(context.structured_tool_output, Some(true));
                 assert_eq!(requested_root, PathBuf::from("."));
+                assert!(explicit_context);
             }
             _ => panic!("expected run"),
         }
@@ -293,10 +306,12 @@ mod tests {
             Launch::Run {
                 context,
                 requested_root,
+                explicit_context,
             } => {
                 assert_eq!(context.name, "claude-code");
                 assert_eq!(context.structured_tool_output, Some(false));
                 assert_eq!(requested_root, PathBuf::from("/tmp/repo"));
+                assert!(explicit_context);
             }
             _ => panic!("expected run"),
         }
@@ -308,9 +323,46 @@ mod tests {
             Launch::Run {
                 context,
                 requested_root,
+                explicit_context,
             } => {
                 assert_eq!(context.name, "default");
                 assert_eq!(requested_root, PathBuf::from("."));
+                assert!(!explicit_context);
+            }
+            _ => panic!("expected run"),
+        }
+        // Whitespace-only ASTROLABE_CONTEXT is treated like unset (not explicit).
+        match parse_launch_from(["astrolabe"], Some("   ".into()), None).unwrap() {
+            Launch::Run {
+                context,
+                explicit_context,
+                ..
+            } => {
+                assert_eq!(context.name, "default");
+                assert!(!explicit_context);
+            }
+            _ => panic!("expected run"),
+        }
+        // Explicit `--context=default` or `ASTROLABE_CONTEXT=default` locks context.
+        match parse(&["astrolabe", "--context=default"]) {
+            Launch::Run {
+                context,
+                explicit_context,
+                ..
+            } => {
+                assert_eq!(context.name, "default");
+                assert!(explicit_context);
+            }
+            _ => panic!("expected run"),
+        }
+        match parse_launch_from(["astrolabe"], Some("default".into()), None).unwrap() {
+            Launch::Run {
+                context,
+                explicit_context,
+                ..
+            } => {
+                assert_eq!(context.name, "default");
+                assert!(explicit_context);
             }
             _ => panic!("expected run"),
         }
@@ -320,7 +372,14 @@ mod tests {
     fn env_context_used_without_cli_flag() {
         let launch = parse_launch_from(["astrolabe"], Some("codex".into()), None).unwrap();
         match launch {
-            Launch::Run { context, .. } => assert_eq!(context.name, "codex"),
+            Launch::Run {
+                context,
+                explicit_context,
+                ..
+            } => {
+                assert_eq!(context.name, "codex");
+                assert!(explicit_context);
+            }
             _ => panic!("expected run"),
         }
     }
@@ -334,7 +393,14 @@ mod tests {
         )
         .unwrap();
         match launch {
-            Launch::Run { context, .. } => assert_eq!(context.name, "cursor"),
+            Launch::Run {
+                context,
+                explicit_context,
+                ..
+            } => {
+                assert_eq!(context.name, "cursor");
+                assert!(explicit_context);
+            }
             _ => panic!("expected run"),
         }
     }

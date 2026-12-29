@@ -94,19 +94,25 @@ npx -y @zlnap/astrolabe setup --yes
 
 **只安装不跑 `setup`，等于客户端根本不会调用 Astrolabe。** 防漂移 Hook 已移除，现通过内置意图路由提示词引导调用；旧版升级后运行 `setup`（或 `astrolabe setup --remove-hooks`）会自动清理遗留的 Astrolabe hooks，且不触碰第三方 hooks（详见 [HOOKS.md](HOOKS.md)）。
 
-会探测本机的 Claude Code、Cursor、Codex、**Google Antigravity（CLI & App）**、Windsurf、Cline、Roo Code、Continue、**OpenCode**、**DeepSeek Harness（DSH）**、**Codebuddy**、**Grok Build**、**Kimi Code**、**ZCode**，交互多选要写入的客户端，并把 Astrolabe **合并**进各自配置（不会清空其它 server）。默认启动命令为 `npx -y @zlnap/astrolabe`，有 `--context=` 的客户端会带上（Antigravity / Codebuddy / Grok / Kimi / ZCode 走 `default` 温和级，不写 `--context`）。常用参数：`--yes`、`--clients=cursor,claude-code,antigravity,opencode,dsh,codebuddy,grok,kimicode,zcode`、`--dry-run`、`--native`、`--list`、`--check-config`（只读检查 Cursor 实际生效的配置和审批，0.17.10 及更早版本没有这个参数）、`--remove-hooks`（仅清理遗留的 Astrolabe hooks，保留其它第三方 hooks）、`--no-always-load`、`--no-cursor-permissions`、`--scope=global|project`（Cursor 与 Antigravity，默认 global）、`--project <dir>`（`--scope=project` 的项目根，默认取 cwd 的 git 根）。
+会探测本机的 Claude Code、Cursor、Codex、**Google Antigravity（CLI & App）**、Windsurf、Cline、Roo Code、Continue、**OpenCode**、**DeepSeek Harness（DSH）**、**Codebuddy**、**Grok Build**、**Kimi Code**、**ZCode**，交互多选要写入的客户端，并把 Astrolabe **无损合并**进各自配置（不会清空其它 server 或你的自定义字段）。默认启动命令为 `npx -y @zlnap/astrolabe`，有 `--context=` 的客户端会带上（Antigravity / Codebuddy / Grok / Kimi / ZCode 走客户端无关的 `default` 温和级，不写 `--context`；省略 `--context` 时服务端也可根据 MCP `initialize.clientInfo` 自动识别已知宿主）。常用参数：`--yes`、`--clients=cursor,claude-code,antigravity,opencode,dsh,codebuddy,grok,kimicode,zcode`、`--dry-run`、`--native`、`--list`、`--check-config`（只读检查 Cursor 实际生效的配置和审批，0.17.10 及更早版本没有这个参数）、`--remove-hooks`（仅清理遗留的 Astrolabe hooks，保留其它第三方 hooks）、`--no-always-load`、`--no-cursor-permissions`、`--scope=global|project`（Cursor 与 Antigravity，默认 global）、`--project <dir>`（`--scope=project` 的项目根，默认取 cwd 的 git 根）。
+
+**无损重跑、GUI 共享 LSP 环境与 Unattached（按需）模式：**
+
+- **全 13 个可写客户端无损合并：** 重跑 `astrolabe setup` 会保留已有 `env`（OpenCode V1/V2 为 `environment`），且**用户已有 env 键始终优先**；同时保留布尔 `disabled`、更大的超时设置（`timeoutSeconds` / `timeout`）以及其它用户自定义顶层键（如 `autoApprove`、`startupTimeoutSec`）。Codex 与 Grok 的 TOML 更新 `[mcp_servers.astrolabe]` 时仅刷新 `command` / `args`，完整保留内联 `env = { ... }`、`startup_timeout_sec`、`tool_timeout_sec`、注释及 `[mcp_servers.astrolabe.env]` 子表。
+- **7 个 GUI 宿主共享 LSP 环境探测：** `cursor`、`antigravity`、`windsurf`、`cline`、`roo`、`continue`、`zcode` 会自动获得 GUI 安全 `PATH`（去重补全已存在的 Homebrew / Cargo / Go / Python / npm 等常用开发目录）、`ASTROLABE_LSP_TIMEOUT=300`，以及探测到 `pyright-langserver` 时的 `ASTROLABE_LSP_PYTHON`。CLI 宿主（`claude-code`、`codex`、`opencode`、`codebuddy`、`grok`、`kimicode`）首次配置保持干净，仅在已有用户 `env`/`environment` 时无损保留。
+- **Unattached（按需）模式与客户端无关 L1：** 全局配置下，若桌面 IDE / App 从 `/`、`$HOME` 或非 git 目录拉起 Astrolabe，服务端不再报错退出，而是自动进入 **unattached（按需）模式**，工具调用直接传 `index_root` 即可开箱使用（最多常驻 3 仓）。非 Claude Code 宿主使用干净的 `default` L1（不再夹带 `ToolSearch` 提示），并支持通过 `initialize.clientInfo` 自动识别宿主上下文。
 
 **MCP 工具短名**（`tools/list` 声明）：`resolve_contx`、`search_code`、`find_symbol`、`find_refs`、`goto_def`、`get_diag`、`get_lang`。旧长名在 `tools/call` 上仍是别名。
 
-- **Google Antigravity（CLI & App）：** 合并进共享配置 `~/.gemini/config/mcp_config.json`（CLI、App、IDE 通用），默认写入 `timeoutSeconds: 300` 与 `tools.*.eager: true`（可用 `--no-always-load` 关闭）；传 `--scope=project` 时写入 `<project>/.agents/mcp_config.json`（固定 `cwd`）和 `<project>/.agents/rules/astrolabe.md`（`trigger: always_on`，需信任工作区才会加载仓库级 MCP 配置）。免审批放行可在 CLI `/permissions` 或 App `Settings > Permissions` 添加 `mcp(astrolabe/*)`。
-- **Cursor（默认 `--scope=global`）：** 写 `~/.cursor/mcp.json`，command 用原生二进制绝对路径，`type: stdio`，`env` 带 `PATH`、`ASTROLABE_LSP_TIMEOUT=300`，探测到 `pyright-langserver` 时写 `ASTROLABE_LSP_PYTHON`。同时在当前项目目录尽力执行一次 `cursor-agent mcp enable astrolabe`，并把 `astrolabe` 从 `mcp-disabled.json` 移除。Cursor 没有基于文件的全局 rules 目录，L1 引导来自 MCP instructions。保留其它 `mcpServers`，可重复执行。
+- **Google Antigravity（CLI & App）：** 合并进共享配置 `~/.gemini/config/mcp_config.json`（CLI、App、IDE 通用），默认写入 `timeoutSeconds: 300`、GUI LSP `env`（`PATH`、`ASTROLABE_LSP_TIMEOUT=300` 及探测到的 `ASTROLABE_LSP_PYTHON`）与 `tools.*.eager: true`（可用 `--no-always-load` 关闭）；传 `--scope=project` 时写入 `<project>/.agents/mcp_config.json`（固定 `cwd`）和 `<project>/.agents/rules/astrolabe.md`（`trigger: always_on`，需信任工作区才会加载仓库级 MCP 配置）。免审批放行可在 CLI `/permissions` 或 App `Settings > Permissions` 添加 `mcp(astrolabe/*)`。
+- **Cursor（默认 `--scope=global`）：** 写 `~/.cursor/mcp.json`，command 用原生二进制绝对路径，`type: stdio`，`env` 带 GUI 安全 `PATH`、`ASTROLABE_LSP_TIMEOUT=300`，探测到 `pyright-langserver` 时写 `ASTROLABE_LSP_PYTHON`。同时在当前项目目录尽力执行一次 `cursor-agent mcp enable astrolabe`，并把 `astrolabe` 从 `mcp-disabled.json` 移除。Cursor 没有基于文件的全局 rules 目录，L1 引导来自 MCP instructions。保留其它 `mcpServers` 与用户自定义 `env` 键，可无损重复执行。
 - **Cursor 项目级（`--scope=project`）：** 对 git 根 / `--project` 写三件套：`<project>/.cursor/mcp.json`（绝对路径、`cwd` 固定项目根、同样的 `env`）、`<project>/.cursor/rules/astrolabe.mdc`（`alwaysApply: true`，正文与 MCP L1 instructions 同源），并对该目录执行 `cursor-agent mcp enable astrolabe` 完成审批。
-- **OpenCode：** 合并进 `~/.config/opencode/opencode.jsonc`（或已有的 `.json` / 旧版 `config.json`，或 `~/.opencode/…`）。自动识别 V1（`mcp.<name>` + `enabled`）、V2（`mcp.servers`）或类 Claude 的 `mcpServers`；在父对象已存在时尽量保留 JSONC 注释。
+- **OpenCode：** 合并进 `~/.config/opencode/opencode.jsonc`（或已有的 `.json` / 旧版 `config.json`，或 `~/.opencode/…`）。自动识别 V1（`mcp.<name>` + `enabled`）、V2（`mcp.servers`）或类 Claude 的 `mcpServers`；保留 JSONC 注释与用户已有的 `environment` / `env` 自定义字段。
 - **DeepSeek Harness：** DSH 的 MCP 是按仓库在 UI 里配的，setup 不会代写，并会从 `~/.dsh/cordis.patch.yml` 清理遗留的 `astrolabe-dsh-guard` 块（不碰 `orca-managed-dsh-hooks`）。
 - **Codebuddy：** MCP 写入 `~/.codebuddy/.mcp.json`（若已有 `mcp.json` / `~/.codebuddy.json` 则合并进优先已存在的那个）。
-- **Grok Build：** MCP 合并进 `~/.grok/config.toml` 的 `[mcp_servers.astrolabe]`（与 Codex 同形）。
+- **Grok Build：** MCP 合并进 `~/.grok/config.toml` 的 `[mcp_servers.astrolabe]`（与 Codex 同形，保留内联 `env`、超时键、注释与 `[mcp_servers.astrolabe.env]`）。
 - **Kimi Code：** MCP 合并进 `~/.kimi-code/mcp.json`。
-- **ZCode：** 合并进 `~/.zcode/cli/config.json` 的 `mcp.servers.astrolabe`。
+- **ZCode：** 合并进 `~/.zcode/cli/config.json` 的 `mcp.servers.astrolabe`（附带共享 GUI LSP `env`）。
 
 若只用 cargo 安装：`astrolabe setup` 在本机有 Node 时会通过 `npx` 跑同一套流程。
 
@@ -270,13 +276,17 @@ node scripts/setup-cursor-permissions.mjs --cli
   "mcpServers": {
     "astrolabe": {
       "command": "astrolabe",
-      "args": [
-        "."
-      ]
+      "args": ["."],
+      "env": {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "ASTROLABE_LSP_TIMEOUT": "300"
+      }
     }
   }
 }
 ```
+
+使用 `astrolabe setup` 会自动注入 GUI 安全 `PATH`、`ASTROLABE_LSP_TIMEOUT=300` 及探测到的 `ASTROLABE_LSP_PYTHON`，重跑时无损保留已有自定义字段；若 IDE 从 `/` 或非 git 目录拉起，Astrolabe 会自动进入 unattached（按需）模式，调用时传 `index_root` 即可直接使用。
 
 ---
 

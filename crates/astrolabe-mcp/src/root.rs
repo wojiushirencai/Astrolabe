@@ -457,6 +457,27 @@ impl ResolvedRoot {
             Self::Repo(_) | Self::Single(_) => None,
         }
     }
+
+    /// Concise MCP-appropriate reason when the server enters unattached
+    /// (on-demand) mode (`TooLarge` / `NotGit`), without terminal `cd` phrasing.
+    pub fn unattached_reason(&self) -> Option<String> {
+        match self {
+            Self::TooLarge { root, files, limit } => Some(format!(
+                "startup directory {} has {} files (limit {limit})",
+                astrolabe_core::paths::display_path(root),
+                if *files > *limit {
+                    format!("more than {limit}")
+                } else {
+                    files.to_string()
+                }
+            )),
+            Self::NotGit(root) => Some(format!(
+                "startup directory {} is not inside a git repository or .astrolabe/project.yml project",
+                astrolabe_core::paths::display_path(root)
+            )),
+            Self::Repo(_) | Self::Single(_) | Self::MultiProject { .. } => None,
+        }
+    }
 }
 
 fn format_multi_project_refuse(root: &Path, children: &[PathBuf]) -> String {
@@ -1478,6 +1499,56 @@ mod tests {
         assert!(msg.contains("not inside a git repository"), "{msg}");
         assert!(msg.contains("git init"), "{msg}");
         assert!(msg.contains("ASTROLABE_ALLOW_NON_GIT_ROOT=1"), "{msg}");
+    }
+
+    #[test]
+    fn unattached_reason_is_concise_and_omits_terminal_cd_phrasing() {
+        let too_large_over = ResolvedRoot::TooLarge {
+            root: PathBuf::from("/"),
+            files: 20_001,
+            limit: 20_000,
+        }
+        .unattached_reason()
+        .unwrap();
+        assert_eq!(
+            too_large_over,
+            "startup directory / has more than 20000 files (limit 20000)"
+        );
+        assert!(!too_large_over.contains("cd into"));
+
+        let too_large_exact = ResolvedRoot::TooLarge {
+            root: PathBuf::from("/tmp/big"),
+            files: 12,
+            limit: 12,
+        }
+        .unattached_reason()
+        .unwrap();
+        assert_eq!(
+            too_large_exact,
+            "startup directory /tmp/big has 12 files (limit 12)"
+        );
+
+        let not_git = ResolvedRoot::NotGit(PathBuf::from("/tmp/plain"))
+            .unattached_reason()
+            .unwrap();
+        assert_eq!(
+            not_git,
+            "startup directory /tmp/plain is not inside a git repository or .astrolabe/project.yml project"
+        );
+        assert!(!not_git.contains("cd into"));
+
+        assert!(ResolvedRoot::Repo(PathBuf::from("/tmp/r"))
+            .unattached_reason()
+            .is_none());
+        assert!(ResolvedRoot::Single(PathBuf::from("/tmp/s"))
+            .unattached_reason()
+            .is_none());
+        assert!(ResolvedRoot::MultiProject {
+            root: PathBuf::from("/tmp/ws"),
+            children: vec![PathBuf::from("/tmp/ws/a"), PathBuf::from("/tmp/ws/b")],
+        }
+        .unattached_reason()
+        .is_none());
     }
 
     #[test]

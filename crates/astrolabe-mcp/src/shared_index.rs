@@ -50,7 +50,7 @@ use serde_json::Value;
 use crate::context::ClientContext;
 
 /// Wire protocol version; bump on any frame change.
-pub(crate) const PROTO: u32 = 3;
+pub(crate) const PROTO: u32 = 4;
 /// How long a call waits for a leader hand-over before going local.
 pub(crate) const QUEUE_BUDGET: Duration = Duration::from_secs(3);
 /// At startup, a held lock with no reachable socket (an older or opted-out
@@ -300,6 +300,9 @@ pub(crate) enum Req {
     Cancel {
         id: u64,
     },
+    SetContext {
+        context: WireContext,
+    },
 }
 
 /// Leader → follower frame: `ok` is the result JSON, `err` an `ErrorData`.
@@ -344,6 +347,7 @@ pub(crate) trait SessionView: Send + Sync {
         cancel: Arc<AtomicBool>,
     ) -> Result<Value, Value>;
     fn read(&self, uri: &str) -> Result<Value, Value>;
+    fn set_context(&self, _context: ClientContext) {}
 }
 
 /// The server side of sharing, implemented by the server.
@@ -440,6 +444,7 @@ mod stub {
         pub(crate) fn is_follower(&self) -> bool {
             false
         }
+        pub(crate) fn update_context(&self, _context: &ClientContext) {}
     }
 
     pub(crate) fn private_socket_path(_root: &Path) -> Option<PathBuf> {

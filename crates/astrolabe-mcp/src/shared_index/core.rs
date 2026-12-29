@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use astrolabe_core::elect::IndexerLock;
 use serde::Serialize;
 
-use super::{Forwarded, Hello, HelloReply, Host, Op, Req, Resp, QUEUE_BUDGET, STARTUP_GRACE};
+use super::{
+    Forwarded, Hello, HelloReply, Host, Op, Req, Resp, WireContext, QUEUE_BUDGET, STARTUP_GRACE,
+};
+use crate::context::ClientContext;
 use crate::session::LockOrRecover;
 
 /// Handshake read/write cap on both ends.
@@ -202,6 +205,15 @@ impl<S: Stream> Conn<S> {
         let _ = write_frame(&mut *self.writer.lock_or_recover(), &Req::Cancel { id });
     }
 
+    pub(crate) fn set_context(&self, context: &WireContext) {
+        let _ = write_frame(
+            &mut *self.writer.lock_or_recover(),
+            &Req::SetContext {
+                context: context.clone(),
+            },
+        );
+    }
+
     pub(crate) fn close(&self) {
         let _ = self
             .writer
@@ -213,7 +225,7 @@ impl<S: Stream> Conn<S> {
 // ---------------------------------------------------------------- election
 
 enum Elected<S: Stream> {
-    Follower(Arc<Conn<S>>, BufReader<S>),
+    Follower(Arc<Conn<S>>, BufReader<S>, WireContext),
     Leader(IndexerLock),
     Independent(String),
 }
@@ -229,7 +241,7 @@ enum Role<S: Stream> {
 pub(crate) struct Shared<T: Transport> {
     root: PathBuf,
     sock: PathBuf,
-    hello: Hello,
+    hello: Mutex<Hello>,
     role: Mutex<Role<T::Stream>>,
     settled: Condvar,
     host: Mutex<Option<Arc<dyn Host>>>,
@@ -263,7 +275,7 @@ impl<T: Transport> Shared<T> {
         Arc::new_cyclic(|me| Self {
             root,
             sock,
-            hello,
+            hello: Mutex::new(hello),
             role: Mutex::new(Role::Electing),
             settled: Condvar::new(),
             host: Mutex::new(None),
@@ -296,6 +308,26 @@ impl<T: Transport> Shared<T> {
         matches!(*self.role.lock_or_recover(), Role::Follower(_))
     }
 
+    /// Update the client context carried on handshakes and, when currently
+    /// following a leader, push the new context to our leader-side session
+    /// view so forwarded calls match our auto-detected output shape.
+    pub(crate) fn update_context(&self, context: &ClientContext) {
+        let wire = WireContext::from(context);
+        let conn = {
+            let role = self.role.lock_or_recover();
+            self.hello.lock_or_recover().context = wire;
+            match &*role {
+                Role::Follower(conn) => Some(Arc::clone(conn)),
+                _ => None,
+            }
+        };
+        if let Some(conn) = conn {
+            let mut writer = conn.writer.lock_or_recover();
+            let latest = self.hello.lock_or_recover().context.clone();
+            let _ = write_frame(&mut *writer, &Req::SetContext { context: latest });
+        }
+    }
+
     /// When this process started serving locally after a hand-over (not at
     /// boot), so the first calls can wait for the warm load.
     pub(crate) fn local_since(&self) -> Option<Instant> {
@@ -310,8 +342,9 @@ impl<T: Transport> Shared<T> {
                 Ok(None) => {}
                 Err(error) => return Elected::Independent(format!("indexer lock: {error}")),
             }
-            match connect::<T>(&self.sock, &self.hello) {
-                Ok((conn, reader)) => return Elected::Follower(conn, reader),
+            let hello = self.hello.lock_or_recover().clone();
+            match connect::<T>(&self.sock, &hello) {
+                Ok((conn, reader)) => return Elected::Follower(conn, reader, hello.context),
                 Err(ConnectError::Refused(reason)) => return Elected::Independent(reason),
                 Err(ConnectError::NoLeader) => {}
             }
@@ -328,13 +361,18 @@ impl<T: Transport> Shared<T> {
 
     fn settle(&self, outcome: Elected<T::Stream>, handover: bool) {
         match outcome {
-            Elected::Follower(conn, reader) => {
+            Elected::Follower(conn, reader, sent_context) => {
                 let mut role = self.role.lock_or_recover();
                 if !matches!(*role, Role::Electing) {
                     // Went local (queue timeout) or shut down meanwhile.
                     drop(role);
                     conn.close();
                     return;
+                }
+                let latest_context = self.hello.lock_or_recover().context.clone();
+                if latest_context != sent_context {
+                    // `update_context` ran while `elect()` dialed with the old context.
+                    conn.set_context(&latest_context);
                 }
                 let weak = self.me.clone();
                 let watched = Arc::clone(&conn);
@@ -378,7 +416,8 @@ impl<T: Transport> Shared<T> {
         if matches!(*self.role.lock_or_recover(), Role::Closed) {
             return false;
         }
-        match T::bind(&self.sock, self.hello.clone(), Arc::clone(host)) {
+        let hello = self.hello.lock_or_recover().clone();
+        match T::bind(&self.sock, hello, Arc::clone(host)) {
             Ok(listener) => {
                 tracing::info!(sock = %self.sock.display(), "shared index: leader, serving other sessions{how}");
                 *leader = Some(listener);
@@ -685,6 +724,16 @@ pub(crate) fn serve_conn<S: Stream>(
                 if let Some(flag) = flags.lock_or_recover().get(&id) {
                     flag.store(true, Ordering::Relaxed);
                 }
+            }
+            Ok(Req::SetContext { context }) => {
+                let ctx: ClientContext = context.into();
+                tracing::info!(
+                    follower_pid = theirs.pid,
+                    session = %theirs.session_id,
+                    context = %ctx.name,
+                    "shared index: follower updated context"
+                );
+                view.set_context(ctx);
             }
             Err(error) => tracing::warn!(%error, "shared index: bad request frame"),
         }

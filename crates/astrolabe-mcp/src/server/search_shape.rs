@@ -364,7 +364,7 @@ mod behaviour {
         let mut server = AstrolabeServer::new_with_cache_budget(dir.clone(), 8 * 1024 * 1024);
         let index = crate::index::build(&dir).expect("index");
         *server.primary.state.write().unwrap() = IndexState::Ready(Arc::new(index));
-        server.structured_output = false;
+        server.set_structured_output(false);
         (server, dir)
     }
 

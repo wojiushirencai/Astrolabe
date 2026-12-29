@@ -5,9 +5,15 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { createHash } = require('crypto');
+const {
+  DEFAULT_LSP_TIMEOUT,
+  whichOnPath,
+  pyrightCandidateDirs,
+  detectPyright,
+  buildGuiLspEnv,
+} = require('./lsp-env');
 
 const SERVER_NAME = 'astrolabe';
-const DEFAULT_LSP_TIMEOUT = '300';
 const L1_PLACEHOLDER = '{{INDEX_ROOT}}';
 
 /**
@@ -309,8 +315,8 @@ function mergeCursorHooksFile(
   let created = false;
   let doc = {};
   if (existsFn(filePath)) {
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^﻿/, '');
-    doc = JSON.parse(raw);
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    doc = raw.trim() === '' ? {} : JSON.parse(raw);
     if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
       throw new Error(`${filePath} root must be a JSON object`);
     }
@@ -371,7 +377,7 @@ function stripCursorHooksFile(
   }
   const text = fs.readFileSync(filePath, 'utf8');
   const raw = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const doc = JSON.parse(raw);
+  const doc = raw.trim() === '' ? {} : JSON.parse(raw);
   if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error(`${filePath} root must be a JSON object`);
   }
@@ -515,77 +521,25 @@ function resolveDisabledPath(home, projectRoot, opts) {
   return path.join(resolveCursorProjectDir(home, projectRoot, opts), 'mcp-disabled.json');
 }
 
-function whichOnPath(cmd, env = process.env) {
-  const pathVar = env.PATH || env.Path || '';
-  const exts =
-    process.platform === 'win32'
-      ? (env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
-      : [''];
-  for (const dir of pathVar.split(path.delimiter).filter(Boolean)) {
-    for (const ext of exts) {
-      const suffix = ext && !cmd.toLowerCase().endsWith(ext.toLowerCase()) ? ext : '';
-      const candidate = path.join(dir, `${cmd}${suffix}`);
-      try {
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
-      } catch {
-        // keep looking
-      }
-    }
-  }
-  return null;
-}
-
-function pyrightCandidateDirs(home, env, platform) {
-  const dirs = [
-    path.join(home, '.local', 'bin'),
-    path.join(home, 'miniconda3', 'bin'),
-    path.join(home, 'anaconda3', 'bin'),
-    path.join(home, '.npm-global', 'bin'),
-  ];
-  if (platform === 'win32') {
-    const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
-    dirs.push(path.join(appData, 'npm'));
-  } else {
-    dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin');
-  }
-  return dirs;
-}
-
-/**
- * Locate `pyright-langserver` on PATH, then in the usual Python/npm install
- * locations. Returns null when absent; setup then omits ASTROLABE_LSP_PYTHON
- * and the server falls back to its normal discovery.
- */
-function detectPyright(
+function buildCursorEnv(
   env = process.env,
-  { whichFn = whichOnPath, existsFn = fs.existsSync, home = os.homedir(), platform = process.platform } = {},
+  {
+    pyrightPath = null,
+    extraPathDirs,
+    home = null,
+    existsFn = fs.existsSync,
+    platform = process.platform,
+    enrichPath = false,
+  } = {},
 ) {
-  const preset = env.ASTROLABE_LSP_PYTHON;
-  if (preset && existsFn(preset)) return preset;
-
-  const onPath = whichFn('pyright-langserver', env);
-  if (onPath) return onPath;
-
-  const names =
-    platform === 'win32'
-      ? ['pyright-langserver.cmd', 'pyright-langserver.exe', 'pyright-langserver']
-      : ['pyright-langserver'];
-  for (const dir of pyrightCandidateDirs(home, env, platform)) {
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      if (existsFn(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
-function buildCursorEnv(env = process.env, { pyrightPath = null } = {}) {
-  const out = {
-    PATH: env.PATH || env.Path || '',
-    ASTROLABE_LSP_TIMEOUT: DEFAULT_LSP_TIMEOUT,
-  };
-  if (pyrightPath) out.ASTROLABE_LSP_PYTHON = pyrightPath;
-  return out;
+  return buildGuiLspEnv(env, {
+    pyrightPath,
+    extraPathDirs,
+    home,
+    existsFn,
+    platform,
+    enrichPath,
+  });
 }
 
 function cursorServerEntry({
@@ -594,12 +548,24 @@ function cursorServerEntry({
   env = process.env,
   pyrightPath = null,
   includeCwd = false,
+  extraPathDirs,
+  home = null,
+  existsFn = fs.existsSync,
+  platform = process.platform,
+  enrichPath = false,
 } = {}) {
   const entry = {
     type: 'stdio',
     command: binPath,
     args: ['.', '--context=cursor'],
-    env: buildCursorEnv(env, { pyrightPath }),
+    env: buildCursorEnv(env, {
+      pyrightPath,
+      extraPathDirs,
+      home,
+      existsFn,
+      platform,
+      enrichPath,
+    }),
   };
   if (includeCwd && projectRoot) entry.cwd = projectRoot;
   return entry;
@@ -845,7 +811,9 @@ function effectiveCursorConfig(home, projectRoot, { env = process.env, configDir
   const globalPath = path.join(resolveCursorConfigDir(home, env, configDir), 'mcp.json');
   const read = (filePath) => {
     try {
-      const doc = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+      const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      if (raw.trim() === '') return { found: false };
+      const doc = JSON.parse(raw);
       if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { error: 'invalid JSON object' };
       const found = doc.mcpServers && Object.hasOwn(doc.mcpServers, SERVER_NAME);
       return { found: Boolean(found), server: found ? doc.mcpServers[SERVER_NAME] : null };
@@ -925,7 +893,10 @@ function removeAstrolabeFromDisabled(
   if (!existsFn(filePath)) {
     return { filePath, skipped: true, changed: false, doc: null };
   }
-  const raw = fs.readFileSync(filePath, 'utf8').replace(/^﻿/, '');
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  if (raw.trim() === '') {
+    return { filePath, skipped: true, changed: false, doc: null };
+  }
   const parsed = JSON.parse(raw);
   if (!Array.isArray(parsed)) {
     throw new Error(`${filePath} must contain a JSON array`);
@@ -1082,7 +1053,9 @@ module.exports = {
   resolveCursorProjectDir,
   resolveApprovalPath,
   resolveDisabledPath,
+  pyrightCandidateDirs,
   detectPyright,
+  buildGuiLspEnv,
   buildCursorEnv,
   cursorServerEntry,
   resolveL1TemplatePath,

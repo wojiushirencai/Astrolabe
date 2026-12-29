@@ -84,7 +84,7 @@ function mergeClaudeCodeHooksSettings(
   if (existsFn(filePath)) {
     const text = fs.readFileSync(filePath, 'utf8');
     const raw = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-    doc = JSON.parse(raw);
+    doc = raw.trim() === '' ? {} : JSON.parse(raw);
     if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
       throw new Error(`${filePath} root must be a JSON object`);
     }
@@ -206,7 +206,7 @@ function stripClaudeCodeHooksSettings(
   }
   const text = fs.readFileSync(filePath, 'utf8');
   const raw = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const doc = JSON.parse(raw);
+  const doc = raw.trim() === '' ? {} : JSON.parse(raw);
   if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error(`${filePath} root must be a JSON object`);
   }

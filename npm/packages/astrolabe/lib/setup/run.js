@@ -34,6 +34,7 @@ function detectAll(home, env = process.env) {
       id: client.id,
       label: client.label,
       context: client.context,
+      guiHost: Boolean(client.guiHost),
       detected,
       evidence,
     };
@@ -73,22 +74,114 @@ function chooseIds(rows, opts) {
   return selectClients(rows);
 }
 
+function isPreviewVisibleEnvKey(key) {
+  return typeof key === 'string' && (key.toLowerCase() === 'path' || key.startsWith('ASTROLABE_'));
+}
+
+function redactPreviewEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+  const out = { ...entry };
+  for (const envKey of ['env', 'environment']) {
+    const raw = entry[envKey];
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const redacted = {};
+      for (const [k, v] of Object.entries(raw)) {
+        redacted[k] = isPreviewVisibleEnvKey(k) ? v : '[redacted]';
+      }
+      out[envKey] = redacted;
+    }
+  }
+  return out;
+}
+
+function redactTomlPreviewBlock(block) {
+  return block
+    .split('\n')
+    .map((line) => {
+      const inlineStart = line.match(/^([ \t]*env[ \t]*=[ \t]*\{)/);
+      if (inlineStart) {
+        let depth = 1;
+        let inBasic = false;
+        let inLiteral = false;
+        let esc = false;
+        let closeIdx = -1;
+        for (let i = inlineStart[0].length; i < line.length; i += 1) {
+          const ch = line[i];
+          if (inBasic) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inBasic = false;
+            continue;
+          }
+          if (inLiteral) {
+            if (ch === "'") inLiteral = false;
+            continue;
+          }
+          if (ch === '"') {
+            inBasic = true;
+          } else if (ch === "'") {
+            inLiteral = true;
+          } else if (ch === '#') {
+            break;
+          } else if (ch === '{') {
+            depth += 1;
+          } else if (ch === '}') {
+            depth -= 1;
+            if (depth === 0) {
+              closeIdx = i;
+              break;
+            }
+          }
+        }
+        if (closeIdx >= 0) {
+          const suffix = line.slice(closeIdx);
+          if (/^\}[ \t]*(?:#.*)?$/.test(suffix)) {
+            const inner = line.slice(inlineStart[0].length, closeIdx).replace(
+              /([A-Za-z0-9_-]+|"[^"]+"|'[^']+')([ \t]*=[ \t]*)("(?:\\.|[^"\\])*"|'[^']*'|[^,}]+)/g,
+              (full, rawKey, eq) => {
+                const unquoted = rawKey.replace(/^["']|["']$/g, '');
+                if (isPreviewVisibleEnvKey(unquoted)) return full;
+                return `${rawKey}${eq}"[redacted]"`;
+              },
+            );
+            return `${inlineStart[0]}${inner}${suffix}`;
+          }
+        }
+      }
+      const dottedMatch = line.match(
+        /^([ \t]*env[ \t]*\.[ \t]*([A-Za-z0-9_-]+|"[^"]+"|'[^']+')[ \t]*=[ \t]*)(.+)$/,
+      );
+      if (dottedMatch) {
+        const unquoted = dottedMatch[2].replace(/^["']|["']$/g, '');
+        if (!isPreviewVisibleEnvKey(unquoted)) {
+          return `${dottedMatch[1]}"[redacted]"`;
+        }
+      }
+      return line;
+    })
+    .join('\n');
+}
+
 function formatEntryPreview(planResult) {
   if (!planResult || planResult.removed || planResult.deleted) return '';
   if (planResult.entryPreview) return String(planResult.entryPreview).trimEnd();
   if (planResult.entry) {
-    return JSON.stringify({ astrolabe: planResult.entry }, null, 2);
+    return JSON.stringify({ astrolabe: redactPreviewEntry(planResult.entry) }, null, 2);
   }
   if (planResult.doc && planResult.doc.mcpServers) {
     return JSON.stringify(
-      { mcpServers: { astrolabe: planResult.doc.mcpServers.astrolabe } },
+      { mcpServers: { astrolabe: redactPreviewEntry(planResult.doc.mcpServers.astrolabe) } },
       null,
       2,
     );
   }
   if (planResult.text) {
-    const match = planResult.text.match(/\[mcp_servers\.astrolabe\][\s\S]*?(?=\n\[|$)/);
-    if (match) return match[0].trimEnd();
+    const tomlSection = clientsMod.findTomlSection(planResult.text, 'mcp_servers.astrolabe');
+    if (tomlSection) {
+      return redactTomlPreviewBlock(
+        planResult.text.slice(tomlSection.headerStart, tomlSection.sectionEnd).trimEnd(),
+      );
+    }
     const managed = planResult.text.match(
       /# >>> astrolabe-managed-dsh-guard >>>[\s\S]*?# <<< astrolabe-managed-dsh-guard <<</,
     );
@@ -242,6 +335,10 @@ async function runAsync(argv = process.argv.slice(2)) {
 
   const cursorSelected = selectedIds.includes('cursor');
   const cursorDetected = cursorSelected && (detectedById.get('cursor') || hasExplicitPathOverride);
+  const anyGuiHostSelected = selectedIds.some((id) => {
+    const client = getClient(id);
+    return Boolean(client && client.guiHost);
+  });
   let projectRoot =
     opts.project || opts.scope === 'project'
       ? cursorMod.resolveProjectRoot(opts.project ? path.resolve(opts.project) : process.cwd())
@@ -249,16 +346,18 @@ async function runAsync(argv = process.argv.slice(2)) {
   let cursorBinPath = null;
   let cursorBinError = null;
   let pyrightPath = null;
+  if (!opts.removeHooks && anyGuiHostSelected) {
+    pyrightPath = clientsMod.detectPyright(process.env, {
+      whichFn: clientsMod.which,
+      home,
+    });
+  }
   if (!opts.removeHooks && cursorDetected) {
     if (!projectRoot) {
       projectRoot = clientsMod.resolveCursorProjectRoot(
         opts.project ? path.resolve(opts.project) : process.cwd(),
       );
     }
-    pyrightPath = clientsMod.detectPyright(process.env, {
-      whichFn: clientsMod.which,
-      home,
-    });
     if (opts.command) {
       cursorBinPath = resolveCommandBinary(opts.command, process.env);
       if (!cursorBinPath) {
@@ -697,8 +796,23 @@ async function runAsync(argv = process.argv.slice(2)) {
         );
       }
     }
+    const hasGuiGlobalSetup = actions.some((action) => {
+      if (action.applied.skipped) return false;
+      const client = getClient(action.id);
+      if (!client || !client.guiHost) return false;
+      if ((action.id === 'cursor' || action.id === 'antigravity') && opts.scope === 'project') {
+        return false;
+      }
+      return true;
+    });
+    if (hasGuiGlobalSetup) {
+      process.stdout.write(
+        '  Note (GUI global setup): if your IDE/app spawns Astrolabe from `/` or a non-git folder, ' +
+          'Astrolabe automatically enters unattached (on-demand) mode where passing `index_root` works out of the box.\n',
+      );
+    }
   }
   return 0;
 }
 
-module.exports = { run, detectAll, resolveHome };
+module.exports = { run, detectAll, resolveHome, formatEntryPreview, redactTomlPreviewBlock };

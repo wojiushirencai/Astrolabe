@@ -375,6 +375,10 @@ impl RootSession {
         self.dormant.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     /// Close admission and stop the watcher. An already admitted writer keeps
     /// leadership until its final guard drops; shutdown waits for those guards.
     pub(crate) fn teardown(&self) {
@@ -770,6 +774,7 @@ impl RootSession {
 pub(crate) struct DispatchState {
     pub dispatcher: Mutex<RootDispatcher>,
     pub sessions: Mutex<HashMap<PathBuf, Arc<RootSession>>>,
+    pub closed: AtomicBool,
     pub children: Vec<PathBuf>,
     pub knobs: McpKnobs,
     pub cache_budget_bytes: u64,
@@ -788,6 +793,7 @@ impl DispatchState {
         Arc::new(Self {
             dispatcher: Mutex::new(RootDispatcher::new(children.clone(), cfg)),
             sessions: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
             children,
             knobs,
             cache_budget_bytes,
@@ -1771,10 +1777,16 @@ pub(crate) fn snapshot_ready_children(
     ready
 }
 
+pub(crate) const SHUTTING_DOWN_MSG: &str =
+    "Astrolabe server is shutting down.\nconfidence: unknown";
+
 pub(crate) fn route_session(
     dispatch: &DispatchState,
     hint: &str,
 ) -> Result<Arc<RootSession>, String> {
+    if dispatch.closed.load(Ordering::SeqCst) {
+        return Err(SHUTTING_DOWN_MSG.to_string());
+    }
     let (path, evicted) = {
         let mut disp = dispatch.dispatcher.lock_or_recover();
         match disp.route(hint) {
@@ -1789,15 +1801,22 @@ pub(crate) fn route_session(
     for evicted in evicted {
         teardown_child(dispatch, &evicted);
     }
-    Ok(ensure_session(dispatch, &path))
+    ensure_session(dispatch, &path).ok_or_else(|| SHUTTING_DOWN_MSG.to_string())
 }
 
-/// Activate (or register) an absolute index root and return its session.
+/// Activate (or register) an absolute index root and return its session, or
+/// `None` if `dispatch` has already been torn down for shutdown.
 ///
 /// Used by per-call `index_root`: the path may be outside the startup child
 /// set; [`RootDispatcher::activate`] registers it, residency / idle eviction
 /// apply, and a cold build starts on first use.
-pub(crate) fn activate_absolute_root(dispatch: &DispatchState, root: &Path) -> Arc<RootSession> {
+pub(crate) fn activate_absolute_root(
+    dispatch: &DispatchState,
+    root: &Path,
+) -> Option<Arc<RootSession>> {
+    if dispatch.closed.load(Ordering::SeqCst) {
+        return None;
+    }
     let (path, evicted) = {
         let mut disp = dispatch.dispatcher.lock_or_recover();
         let path = root.to_path_buf();
@@ -1810,15 +1829,18 @@ pub(crate) fn activate_absolute_root(dispatch: &DispatchState, root: &Path) -> A
     ensure_session(dispatch, &path)
 }
 
-fn ensure_session(dispatch: &DispatchState, root: &Path) -> Arc<RootSession> {
+fn ensure_session(dispatch: &DispatchState, root: &Path) -> Option<Arc<RootSession>> {
     let mut map = dispatch.sessions.lock_or_recover();
+    if dispatch.closed.load(Ordering::SeqCst) {
+        return None;
+    }
     // Match Windows verbatim / plain forms of the same path so one project
     // does not get two sessions (and two cold builds).
     if let Some((_, existing)) = map
         .iter()
         .find(|(k, _)| astrolabe_core::paths::paths_eq_normalized(k, root))
     {
-        return Arc::clone(existing);
+        return Some(Arc::clone(existing));
     }
     let session = RootSession::new(
         root.to_path_buf(),
@@ -1829,7 +1851,7 @@ fn ensure_session(dispatch: &DispatchState, root: &Path) -> Arc<RootSession> {
     map.insert(session.root.clone(), Arc::clone(&session));
     drop(map);
     start_root_indexing(Arc::clone(&session));
-    session
+    Some(session)
 }
 
 pub(crate) fn teardown_child(dispatch: &DispatchState, root: &Path) {
@@ -1941,16 +1963,16 @@ pub(crate) fn start_idle_ticker(
         .expect("failed to spawn idle-evict thread");
 }
 
-pub(crate) fn teardown_all(dispatch: &DispatchState) {
-    let sessions: Vec<Arc<RootSession>> = dispatch
-        .sessions
-        .lock_or_recover()
-        .drain()
-        .map(|(_, s)| s)
-        .collect();
-    for session in sessions {
+pub(crate) fn teardown_all(dispatch: &DispatchState) -> Vec<Arc<RootSession>> {
+    let sessions: Vec<Arc<RootSession>> = {
+        let mut map = dispatch.sessions.lock_or_recover();
+        dispatch.closed.store(true, Ordering::SeqCst);
+        map.drain().map(|(_, s)| s).collect()
+    };
+    for session in &sessions {
         session.teardown();
     }
+    sessions
 }
 
 #[cfg(test)]

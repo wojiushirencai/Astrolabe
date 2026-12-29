@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { parseJsonc, upsertJsoncProperty } = require('./jsonc');
 const { expandHome, readEnvDir } = require('./cursor');
+const { mergeServerEntry } = require('./merge-entry');
 
 function resolveOpenCodeConfigDir(home, env = process.env, configDir = null) {
   const explicit = expandHome(configDir, home);
@@ -112,12 +113,20 @@ function mergeOpenCodeMcpFile(filePath, launch, { create = true, existsFn = fs.e
   let created = false;
   let raw = '';
   let format = 'v1';
+  let parsedDoc = null;
   if (existsFn(filePath)) {
     raw = fs.readFileSync(filePath, 'utf8');
-    try {
-      format = detectOpenCodeMcpFormat(parseJsonc(raw));
-    } catch (err) {
-      throw new Error(`${filePath} is not valid JSON/JSONC: ${err.message}`);
+    if (raw.replace(/^\uFEFF/, '').trim() === '') {
+      parsedDoc = {};
+      format = 'v1';
+      raw = '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
+    } else {
+      try {
+        parsedDoc = parseJsonc(raw);
+        format = detectOpenCodeMcpFormat(parsedDoc);
+      } catch (err) {
+        throw new Error(`${filePath} is not valid JSON/JSONC: ${err.message}`);
+      }
     }
   } else if (!create) {
     return { skipped: true, reason: `missing ${filePath} (will not create)` };
@@ -126,11 +135,41 @@ function mergeOpenCodeMcpFile(filePath, launch, { create = true, existsFn = fs.e
     raw = '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
   }
 
-  const entry = openCodeServerEntry(launch, format);
+  const nextEntry = openCodeServerEntry(launch, format);
   let parentPath;
   if (format === 'mcpServers') parentPath = ['mcpServers'];
   else if (format === 'v2') parentPath = ['mcp', 'servers'];
   else parentPath = ['mcp'];
+
+  let existingEntry = null;
+  if (parsedDoc && typeof parsedDoc === 'object' && !Array.isArray(parsedDoc)) {
+    let cursor = parsedDoc;
+    for (const seg of parentPath) {
+      cursor = cursor && typeof cursor === 'object' && !Array.isArray(cursor) ? cursor[seg] : null;
+    }
+    if (
+      cursor &&
+      typeof cursor === 'object' &&
+      !Array.isArray(cursor) &&
+      Object.prototype.hasOwnProperty.call(cursor, 'astrolabe')
+    ) {
+      existingEntry = cursor.astrolabe;
+    }
+  }
+
+  const useMcpServers = format === 'mcpServers';
+  if (
+    format === 'v1' &&
+    existingEntry &&
+    typeof existingEntry === 'object' &&
+    !Array.isArray(existingEntry) &&
+    typeof existingEntry.enabled === 'boolean'
+  ) {
+    nextEntry.enabled = existingEntry.enabled;
+  }
+  const entry = mergeServerEntry(existingEntry, nextEntry, {
+    envKey: useMcpServers ? 'env' : 'environment',
+  });
 
   const result = upsertJsoncProperty(raw, parentPath, 'astrolabe', entry, { indent: 2 });
   return {

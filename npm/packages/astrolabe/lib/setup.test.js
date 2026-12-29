@@ -18,6 +18,8 @@ const kimicodeMod = require('./setup/kimicode');
 const zcodeMod = require('./setup/zcode');
 const opencodeMod = require('./setup/opencode');
 const dshMod = require('./setup/dsh');
+const mergeEntryMod = require('./setup/merge-entry');
+const lspEnvMod = require('./setup/lsp-env');
 const { CLIENTS, CATALOG_TOOL_NAMES } = clientsMod;
 
 const BIN = path.join(__dirname, '..', 'bin', 'astrolabe.js');
@@ -5435,3 +5437,1529 @@ test('antigravity: --scope=project writes .agents/mcp_config.json (cwd pinned) a
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('merge-entry.js: mergeServerEntry preserves user env/environment, disabled, larger timeouts, and unknown keys while replacing managed keys', () => {
+  const next = {
+    command: 'astrolabe',
+    args: ['.'],
+    timeoutSeconds: 300,
+    env: {
+      PATH: '/usr/bin:/opt/homebrew/bin',
+      ASTROLABE_LSP_TIMEOUT: '300',
+      ASTROLABE_LSP_PYTHON: '/detected/pyright-langserver',
+    },
+  };
+
+  // Fresh install (no existing entry): clones cleanly
+  const fresh = mergeEntryMod.mergeServerEntry(null, next);
+  assert.deepEqual(fresh, next);
+  assert.notEqual(fresh, next);
+  assert.notEqual(fresh.args, next.args);
+  assert.notEqual(fresh.env, next.env);
+
+  // Empty env object on fresh install is omitted
+  const emptyEnv = mergeEntryMod.mergeServerEntry(undefined, {
+    command: 'astrolabe',
+    args: ['.'],
+    env: {},
+  });
+  assert.equal(Object.hasOwn(emptyEnv, 'env'), false);
+
+  // Existing user entry: user env overrides win, new nextEnv keys added,
+  // boolean disabled/enabled, user-pinned cwd (when nextEntry omits cwd), larger timeouts,
+  // and unknown keys preserved; other managed keys omitted by nextEntry
+  // (alwaysLoad, tools, type) are NOT carried over.
+  const existing = {
+    command: 'old-cmd',
+    args: ['old'],
+    type: 'old-type',
+    cwd: '/user/pinned/cwd',
+    enabled: false,
+    alwaysLoad: true,
+    tools: { search_code: { eager: true } },
+    disabled: false,
+    timeoutSeconds: 600,
+    timeout: 120000,
+    autoApprove: ['search_code', 'find_symbol'],
+    startupTimeoutSec: 45,
+    env: {
+      ASTROLABE_LSP_TIMEOUT: '900',
+      ASTROLABE_LSP_PYTHON: '/user/custom/pyright',
+      CUSTOM_TOKEN: 'keep-me',
+    },
+  };
+  const merged = mergeEntryMod.mergeServerEntry(existing, next);
+  assert.equal(merged.command, 'astrolabe');
+  assert.deepEqual(merged.args, ['.']);
+  assert.equal(Object.hasOwn(merged, 'type'), false);
+  assert.equal(merged.cwd, '/user/pinned/cwd');
+  assert.equal(merged.enabled, false);
+  assert.equal(Object.hasOwn(merged, 'alwaysLoad'), false);
+  assert.equal(Object.hasOwn(merged, 'tools'), false);
+  assert.equal(merged.disabled, false);
+  assert.equal(merged.timeoutSeconds, 600);
+  assert.equal(merged.timeout, 120000);
+  assert.deepEqual(merged.autoApprove, ['search_code', 'find_symbol']);
+  assert.equal(merged.startupTimeoutSec, 45);
+  assert.deepEqual(merged.env, {
+    PATH: '/usr/bin:/opt/homebrew/bin',
+    ASTROLABE_LSP_TIMEOUT: '900',
+    ASTROLABE_LSP_PYTHON: '/user/custom/pyright',
+    CUSTOM_TOKEN: 'keep-me',
+  });
+
+  // Explicit nextEntry.cwd overrides existing.cwd (e.g., --scope=project)
+  const mergedWithCwd = mergeEntryMod.mergeServerEntry(
+    { cwd: '/old/cwd' },
+    { command: 'astrolabe', args: ['.'], cwd: '/project/root' },
+  );
+  assert.equal(mergedWithCwd.cwd, '/project/root');
+
+  // Smaller or invalid existing timeouts are upgraded when nextEntry defines that key;
+  // when nextEntry omits a timeout key, even 0 or non-numeric strings like "60s" are preserved.
+  const upgradedTimeout = mergeEntryMod.mergeServerEntry(
+    { timeoutSeconds: 60, timeout: '60s', disabled: 'not-a-bool' },
+    { command: 'astrolabe', args: ['.'], timeoutSeconds: 300 },
+  );
+  assert.equal(upgradedTimeout.timeoutSeconds, 300);
+  assert.equal(upgradedTimeout.timeout, '60s');
+  assert.equal(Object.hasOwn(upgradedTimeout, 'disabled'), false);
+
+  const zeroTimeout = mergeEntryMod.mergeServerEntry(
+    { timeoutSeconds: -5, timeout: 0 },
+    { command: 'astrolabe', args: ['.'], timeoutSeconds: 300 },
+  );
+  assert.equal(zeroTimeout.timeoutSeconds, 300);
+  assert.equal(zeroTimeout.timeout, 0);
+
+  // Explicit disabled in nextEntry takes precedence over existing.disabled
+  const explicitDisabled = mergeEntryMod.mergeServerEntry(
+    { disabled: true },
+    { command: 'astrolabe', args: ['.'], disabled: false },
+  );
+  assert.equal(explicitDisabled.disabled, false);
+
+  // OpenCode V1/V2 envKey: 'environment'
+  const ocMerged = mergeEntryMod.mergeServerEntry(
+    {
+      type: 'local',
+      command: ['old'],
+      enabled: true,
+      environment: { FOO: 'bar', ASTROLABE_LSP_TIMEOUT: '750' },
+      timeout: 90000,
+      disabled: true,
+      extraHint: 'keep',
+    },
+    { type: 'local', command: ['astrolabe', '.'] },
+    { envKey: 'environment' },
+  );
+  assert.deepEqual(ocMerged.command, ['astrolabe', '.']);
+  assert.equal(ocMerged.enabled, true);
+  assert.deepEqual(ocMerged.environment, { FOO: 'bar', ASTROLABE_LSP_TIMEOUT: '750' });
+  assert.equal(Object.hasOwn(ocMerged, 'env'), false);
+  assert.equal(ocMerged.timeout, 90000);
+  assert.equal(ocMerged.disabled, true);
+  assert.equal(ocMerged.extraHint, 'keep');
+});
+
+test('merge-entry.js: mergeTomlSection and mergeCodexToml preserve comments, inline env, timeouts, multi-line values, and .env sub-tables idempotently', () => {
+  const home = tmpHome();
+  try {
+    const filePath = path.join(home, 'config.toml');
+    const initial = [
+      'model = "gpt-5"',
+      '',
+      '[mcp_servers.astrolabe]',
+      '# User comment about Astrolabe',
+      'command = "old-astrolabe"',
+      'args = [',
+      '  "-y", # keep replacing whole array',
+      '  "@zlnap/astrolabe",',
+      '  "."',
+      ']',
+      'env = { CUSTOM_INLINE = "1", ASTROLABE_LSP_TIMEOUT = "600" }',
+      'startup_timeout_sec = 45',
+      'tool_timeout_sec = 180',
+      'note = """',
+      'command = "literal inside multiline string"',
+      '[not.a.table]',
+      '"""',
+      '',
+      '[mcp_servers.astrolabe.env]',
+      'ASTROLABE_LSP_PYTHON = "/custom/pyright-langserver"',
+      'SUBTABLE_KEY = "keep-subtable"',
+      '',
+      '[mcp_servers.other]',
+      'command = "other"',
+      'args = ["1"]',
+      '',
+    ].join('\n');
+    fs.writeFileSync(filePath, initial);
+
+    const launch = { command: 'astrolabe', args: ['.', '--context=codex'] };
+    const first = clientsMod.mergeCodexToml(filePath, launch);
+    assert.equal(first.replaced, true);
+    assert.match(first.text, /model = "gpt-5"/);
+    assert.match(first.text, /# User comment about Astrolabe/);
+    assert.match(first.text, /command = "astrolabe"/);
+    assert.match(first.text, /args = \[".", "--context=codex"\]/);
+    assert.doesNotMatch(first.text, /command = "old-astrolabe"/);
+    assert.doesNotMatch(first.text, /keep replacing whole array/);
+    assert.match(first.text, /env = \{ CUSTOM_INLINE = "1", ASTROLABE_LSP_TIMEOUT = "600" \}/);
+    assert.match(first.text, /startup_timeout_sec = 45/);
+    assert.match(first.text, /tool_timeout_sec = 180/);
+    assert.match(first.text, /command = "literal inside multiline string"/);
+    assert.match(first.text, /\[not\.a\.table\]/);
+    assert.match(first.text, /\[mcp_servers\.astrolabe\.env\]\nASTROLABE_LSP_PYTHON = "\/custom\/pyright-langserver"\nSUBTABLE_KEY = "keep-subtable"/);
+    assert.match(first.text, /\[mcp_servers\.other\]\ncommand = "other"\nargs = \["1"\]/);
+
+    // Re-running is byte-for-byte idempotent
+    fs.writeFileSync(filePath, first.text);
+    const second = clientsMod.mergeCodexToml(filePath, launch);
+    assert.equal(second.text, first.text);
+
+    // Section starting at top of file with only custom keys inserts managed lines cleanly
+    const topOnlyPath = path.join(home, 'top-only.toml');
+    fs.writeFileSync(
+      topOnlyPath,
+      '# top comment\n[mcp_servers.astrolabe]\n# keep section comment\nstartup_timeout_sec = 30\n',
+    );
+    const topRes = clientsMod.mergeCodexToml(topOnlyPath, launch);
+    assert.equal(
+      topRes.text,
+      '# top comment\n\n[mcp_servers.astrolabe]\n# keep section comment\ncommand = "astrolabe"\nargs = [".", "--context=codex"]\nstartup_timeout_sec = 30\n',
+    );
+
+    // Direct mergeTomlSection unit check when section starts at byte 0 with no leading blank lines
+    const startPath = path.join(home, 'start.toml');
+    fs.writeFileSync(startPath, '[mcp_servers.astrolabe]\ncommand = "old"\nstartup_timeout_sec = 20\n');
+    const startRes = clientsMod.mergeCodexToml(startPath, launch);
+    assert.equal(
+      startRes.text,
+      '[mcp_servers.astrolabe]\ncommand = "astrolabe"\nargs = [".", "--context=codex"]\nstartup_timeout_sec = 20\n',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('lsp-env.js: detectPyright, buildGuiLspEnv, and buildCursorEnv backward compatibility', () => {
+  // Candidate dirs on POSIX and Windows
+  const posixDirs = lspEnvMod.commonDevPathDirs('/Users/alice', {}, 'darwin');
+  assert.ok(posixDirs.includes('/opt/homebrew/bin'));
+  assert.ok(posixDirs.includes('/usr/local/bin'));
+  assert.ok(posixDirs.includes('/Users/alice/.cargo/bin'));
+  assert.ok(posixDirs.includes('/Users/alice/.local/bin'));
+  assert.ok(posixDirs.includes('/Users/alice/go/bin'));
+  assert.ok(posixDirs.includes('/Users/alice/miniconda3/bin'));
+  assert.ok(posixDirs.includes('/Users/alice/anaconda3/bin'));
+  assert.ok(posixDirs.includes('/Users/alice/.npm-global/bin'));
+
+  const winDirs = lspEnvMod.commonDevPathDirs(
+    'C:\\Users\\alice',
+    { APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' },
+    'win32',
+  );
+  assert.ok(winDirs.includes('C:\\Users\\alice\\.cargo\\bin'));
+  assert.ok(winDirs.includes('C:\\Users\\alice\\AppData\\Roaming\\npm'));
+
+  // detectPyright: preset env -> PATH -> candidate dirs -> null
+  assert.equal(
+    lspEnvMod.detectPyright(
+      { ASTROLABE_LSP_PYTHON: '/preset/pyright', PATH: '' },
+      { whichFn: () => null, existsFn: (p) => p === '/preset/pyright', home: '/h', platform: 'linux' },
+    ),
+    '/preset/pyright',
+  );
+  assert.equal(
+    lspEnvMod.detectPyright(
+      { PATH: '/custom/bin' },
+      {
+        whichFn: (cmd) => (cmd === 'pyright-langserver' ? '/custom/bin/pyright-langserver' : null),
+        existsFn: () => false,
+        home: '/h',
+        platform: 'linux',
+      },
+    ),
+    '/custom/bin/pyright-langserver',
+  );
+  assert.equal(
+    lspEnvMod.detectPyright(
+      { PATH: '' },
+      {
+        whichFn: () => null,
+        existsFn: (p) => p === '/h/miniconda3/bin/pyright-langserver',
+        home: '/h',
+        platform: 'linux',
+      },
+    ),
+    '/h/miniconda3/bin/pyright-langserver',
+  );
+  assert.equal(
+    lspEnvMod.detectPyright(
+      { PATH: '' },
+      {
+        whichFn: () => null,
+        existsFn: (p) => p === 'C:\\Users\\a\\AppData\\Roaming\\npm\\pyright-langserver.cmd',
+        home: 'C:\\Users\\a',
+        platform: 'win32',
+      },
+    ),
+    'C:\\Users\\a\\AppData\\Roaming\\npm\\pyright-langserver.cmd',
+  );
+
+  // buildGuiLspEnv: deterministic extraPathDirs + existsFn + deduplication
+  const existingSet = new Set(['/opt/homebrew/bin', '/Users/alice/.cargo/bin', '/Users/alice/go/bin']);
+  const guiEnv = lspEnvMod.buildGuiLspEnv(
+    { PATH: '/usr/bin:/bin:/opt/homebrew/bin:/usr/bin' },
+    {
+      pyrightPath: '/opt/homebrew/bin/pyright-langserver',
+      extraPathDirs: [
+        '/opt/homebrew/bin',
+        '/does/not/exist',
+        '/Users/alice/.cargo/bin',
+        '/Users/alice/go/bin',
+      ],
+      existsFn: (dir) => existingSet.has(dir),
+      platform: 'darwin',
+    },
+  );
+  assert.deepEqual(guiEnv, {
+    PATH: '/usr/bin:/bin:/opt/homebrew/bin:/Users/alice/.cargo/bin:/Users/alice/go/bin',
+    ASTROLABE_LSP_TIMEOUT: '300',
+    ASTROLABE_LSP_PYTHON: '/opt/homebrew/bin/pyright-langserver',
+  });
+
+  // Windows case-insensitive PATH deduplication
+  const winEnv = lspEnvMod.buildGuiLspEnv(
+    { Path: 'C:\\Windows\\System32;C:\\Tools;c:\\tools' },
+    {
+      extraPathDirs: ['C:\\TOOLS', 'C:\\Users\\alice\\.cargo\\bin'],
+      existsFn: (dir) => dir === 'C:\\Users\\alice\\.cargo\\bin',
+      platform: 'win32',
+    },
+  );
+  assert.deepEqual(winEnv, {
+    PATH: 'C:\\Windows\\System32;C:\\Tools;C:\\Users\\alice\\.cargo\\bin',
+    ASTROLABE_LSP_TIMEOUT: '300',
+  });
+
+  // buildCursorEnv remains backward compatible (exact PATH when enrichPath not enabled)
+  const cursorEnv = cursorMod.buildCursorEnv(
+    { PATH: '/bin:/usr/bin' },
+    { pyrightPath: '/x/pyright-langserver' },
+  );
+  assert.deepEqual(cursorEnv, {
+    PATH: '/bin:/usr/bin',
+    ASTROLABE_LSP_TIMEOUT: '300',
+    ASTROLABE_LSP_PYTHON: '/x/pyright-langserver',
+  });
+});
+
+test('CLIENTS capability metadata: guiHost distinguishes 7 GUI hosts from 7 CLI/UI hosts', () => {
+  const guiHosts = CLIENTS.filter((c) => c.guiHost === true).map((c) => c.id).sort();
+  const nonGuiHosts = CLIENTS.filter((c) => c.guiHost === false).map((c) => c.id).sort();
+  assert.deepEqual(guiHosts, [
+    'antigravity',
+    'cline',
+    'continue',
+    'cursor',
+    'roo',
+    'windsurf',
+    'zcode',
+  ]);
+  assert.deepEqual(nonGuiHosts, [
+    'claude-code',
+    'codebuddy',
+    'codex',
+    'deepseek-harness',
+    'grok',
+    'kimicode',
+    'opencode',
+  ]);
+  assert.equal(guiHosts.length + nonGuiHosts.length, CLIENTS.length);
+
+  const home = tmpHome();
+  try {
+    const rows = runMod.detectAll(home, { PATH: '/nonexistent' });
+    assert.equal(rows.length, 14);
+    for (const row of rows) {
+      assert.equal(typeof row.guiHost, 'boolean');
+      assert.equal(row.guiHost, clientsMod.getClient(row.id).guiHost);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Fresh setup matrix: all 7 GUI hosts receive GUI LSP env while all 6 writable CLI hosts stay clean', () => {
+  const home = tmpHome();
+  try {
+    const fakeBin = path.join(home, 'fake-bin');
+    const localBin = path.join(home, '.local', 'bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(localBin, { recursive: true });
+    const pyrightBinName = process.platform === 'win32' ? 'pyright-langserver.cmd' : 'pyright-langserver';
+    const fakePyright = path.join(fakeBin, pyrightBinName);
+    fs.writeFileSync(fakePyright, '#!/bin/sh\nexit 0\n');
+    const fakeAstrolabe = path.join(fakeBin, 'astrolabe');
+    fs.writeFileSync(fakeAstrolabe, '#!/bin/sh\nexit 0\n');
+
+    // Prepare host dirs so every writable client creates its fresh MCP file
+    const vsUserData = path.join(home, 'vscode-data');
+    fs.mkdirSync(path.join(home, '.cursor'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.codeium', 'windsurf'), { recursive: true });
+    fs.mkdirSync(
+      path.join(vsUserData, 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'settings'),
+      { recursive: true },
+    );
+    fs.mkdirSync(
+      path.join(vsUserData, 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings'),
+      { recursive: true },
+    );
+    fs.mkdirSync(path.join(home, '.continue'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.codebuddy'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.grok'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.kimi-code'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.zcode', 'cli'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: fakeBin,
+      VSCODE_USER_DATA_DIR: vsUserData,
+    };
+
+    const guiIds = ['cursor', 'antigravity', 'windsurf', 'cline', 'roo', 'continue', 'zcode'];
+    const cliIds = ['claude-code', 'codex', 'opencode', 'codebuddy', 'grok', 'kimicode'];
+
+    for (const id of [...guiIds, ...cliIds]) {
+      const client = clientsMod.getClient(id);
+      const launch = clientsMod.resolveLaunch({ context: client.context, native: true });
+      const applied = client
+        .plan({
+          home,
+          launch,
+          env,
+          cursorBinPath: fakeAstrolabe,
+          projectRoot: home,
+          detected: true,
+        })
+        .apply();
+      assert.equal(Boolean(applied.skipped), false, `${id} should not be skipped`);
+      applied.write();
+
+      if (id === 'codex' || id === 'grok') {
+        const text = fs.readFileSync(applied.filePath, 'utf8');
+        assert.doesNotMatch(text, /ASTROLABE_LSP_TIMEOUT/, `${id} CLI fresh setup must stay clean`);
+        assert.doesNotMatch(text, /ASTROLABE_LSP_PYTHON/, `${id} CLI fresh setup must stay clean`);
+        assert.doesNotMatch(text, /\benv\b/, `${id} CLI fresh setup must stay clean`);
+        continue;
+      }
+
+      let serverEntry;
+      if (id === 'opencode') {
+        const doc = clientsMod.parseJsonc(fs.readFileSync(applied.filePath, 'utf8'));
+        serverEntry = doc.mcp.astrolabe;
+      } else if (id === 'zcode') {
+        const doc = JSON.parse(fs.readFileSync(applied.filePath, 'utf8'));
+        serverEntry = doc.mcp.servers.astrolabe;
+      } else {
+        const doc = JSON.parse(fs.readFileSync(applied.filePath, 'utf8'));
+        serverEntry = doc.mcpServers.astrolabe;
+      }
+
+      if (client.guiHost) {
+        assert.ok(serverEntry.env && typeof serverEntry.env === 'object', `${id} must have env`);
+        assert.equal(serverEntry.env.ASTROLABE_LSP_TIMEOUT, '300', `${id} timeout env`);
+        assert.equal(serverEntry.env.ASTROLABE_LSP_PYTHON, fakePyright, `${id} pyright env`);
+        const pathParts = serverEntry.env.PATH.split(path.delimiter);
+        assert.ok(pathParts.includes(fakeBin), `${id} PATH should keep env.PATH`);
+        assert.ok(pathParts.includes(localBin), `${id} PATH should enrich existing ~/.local/bin`);
+      } else {
+        assert.equal(serverEntry.env, undefined, `${id} CLI fresh setup must not inject env`);
+        assert.equal(
+          serverEntry.environment,
+          undefined,
+          `${id} CLI fresh setup must not inject environment`,
+        );
+      }
+    }
+
+    // Also verify via CLI run.js that selecting a non-Cursor GUI host (antigravity) probes pyright
+    const cliHome = tmpHome();
+    try {
+      const cliBin = path.join(cliHome, 'py-bin');
+      fs.mkdirSync(cliBin, { recursive: true });
+      const cliPyright = path.join(cliBin, pyrightBinName);
+      fs.writeFileSync(cliPyright, '#!/bin/sh\nexit 0\n');
+      const res = spawnSync(
+        process.execPath,
+        [BIN, 'setup', '--yes', '--clients=antigravity', '--native', '--home', cliHome],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            HOME: cliHome,
+            USERPROFILE: cliHome,
+            PATH: cliBin,
+            ASTROLABE_LSP_PYTHON: '',
+          },
+        },
+      );
+      assert.equal(res.status, 0, res.stderr + res.stdout);
+      const agyDoc = JSON.parse(
+        fs.readFileSync(path.join(cliHome, '.gemini', 'config', 'mcp_config.json'), 'utf8'),
+      );
+      assert.equal(agyDoc.mcpServers.astrolabe.env.ASTROLABE_LSP_TIMEOUT, '300');
+      assert.equal(agyDoc.mcpServers.astrolabe.env.ASTROLABE_LSP_PYTHON, cliPyright);
+    } finally {
+      fs.rmSync(cliHome, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('13-client lossless re-run matrix: preserves custom env/environment, user LSP overrides, disabled, timeouts, custom keys, and TOML sub-tables', () => {
+  const home = tmpHome();
+  try {
+    const detectedPyright = '/detected/auto/pyright-langserver';
+    const userPyright = '/user/override/pyright-langserver';
+    const fakeBin = path.join(home, 'bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const fakeAstrolabe = path.join(fakeBin, 'astrolabe');
+    fs.writeFileSync(fakeAstrolabe, '#!/bin/sh\nexit 0\n');
+    const vsUserData = path.join(home, 'vscode-data');
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      PATH: fakeBin,
+      VSCODE_USER_DATA_DIR: vsUserData,
+    };
+
+    const userEnvOverrides = {
+      CUSTOM_USER_VAR: 'keep-me',
+      ASTROLABE_LSP_PYTHON: userPyright,
+      ASTROLABE_LSP_TIMEOUT: '900',
+    };
+
+    const seededCustomFields = (envKey = 'env') => ({
+      command: 'old-astrolabe',
+      args: ['old-arg'],
+      disabled: false,
+      timeoutSeconds: 600,
+      timeout: 120000,
+      autoApprove: ['search_code'],
+      customUserFlag: 'preserve-me',
+      [envKey]: { ...userEnvOverrides },
+    });
+
+    const jsonClients = [
+      { id: 'claude-code', filePath: path.join(home, '.claude.json') },
+      { id: 'cursor', filePath: path.join(home, '.cursor', 'mcp.json') },
+      { id: 'windsurf', filePath: path.join(home, '.codeium', 'windsurf', 'mcp_config.json') },
+      {
+        id: 'cline',
+        filePath: path.join(
+          vsUserData,
+          'User',
+          'globalStorage',
+          'saoudrizwan.claude-dev',
+          'settings',
+          'cline_mcp_settings.json',
+        ),
+      },
+      {
+        id: 'roo',
+        filePath: path.join(
+          vsUserData,
+          'User',
+          'globalStorage',
+          'rooveterinaryinc.roo-cline',
+          'settings',
+          'mcp_settings.json',
+        ),
+      },
+      { id: 'continue', filePath: path.join(home, '.continue', 'mcp.json') },
+      { id: 'codebuddy', filePath: path.join(home, '.codebuddy', '.mcp.json') },
+      { id: 'kimicode', filePath: path.join(home, '.kimi-code', 'mcp.json') },
+      { id: 'antigravity', filePath: path.join(home, '.gemini', 'config', 'mcp_config.json') },
+    ];
+
+    // 1. All 9 JSON mcpServers clients
+    for (const spec of jsonClients) {
+      fs.mkdirSync(path.dirname(spec.filePath), { recursive: true });
+      fs.writeFileSync(
+        spec.filePath,
+        JSON.stringify(
+          {
+            mcpServers: {
+              other: { command: 'other-mcp', args: [] },
+              astrolabe: seededCustomFields('env'),
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      const client = clientsMod.getClient(spec.id);
+      const launch = clientsMod.resolveLaunch({ context: client.context, native: true });
+      const runOnce = () => {
+        const applied = client
+          .plan({
+            home,
+            launch,
+            env,
+            pyrightPath: detectedPyright,
+            cursorBinPath: fakeAstrolabe,
+            projectRoot: home,
+            detected: true,
+          })
+          .apply();
+        assert.equal(Boolean(applied.skipped), false, `${spec.id} skipped`);
+        applied.write();
+      };
+      runOnce();
+      const firstRaw = fs.readFileSync(spec.filePath, 'utf8');
+      const doc = JSON.parse(firstRaw);
+      assert.deepEqual(doc.mcpServers.other, { command: 'other-mcp', args: [] });
+      const entry = doc.mcpServers.astrolabe;
+      assert.equal(entry.command, spec.id === 'cursor' ? fakeAstrolabe : 'astrolabe', `${spec.id} command`);
+      assert.equal(entry.disabled, false, `${spec.id} disabled`);
+      assert.equal(entry.timeoutSeconds, 600, `${spec.id} timeoutSeconds`);
+      assert.equal(entry.timeout, 120000, `${spec.id} timeout`);
+      assert.deepEqual(entry.autoApprove, ['search_code'], `${spec.id} autoApprove`);
+      assert.equal(entry.customUserFlag, 'preserve-me', `${spec.id} customUserFlag`);
+      assert.equal(entry.env.CUSTOM_USER_VAR, 'keep-me', `${spec.id} CUSTOM_USER_VAR`);
+      assert.equal(entry.env.ASTROLABE_LSP_PYTHON, userPyright, `${spec.id} user pyright wins`);
+      assert.equal(entry.env.ASTROLABE_LSP_TIMEOUT, '900', `${spec.id} user timeout wins`);
+      if (client.guiHost) {
+        assert.equal(typeof entry.env.PATH, 'string', `${spec.id} GUI host keeps enriched PATH`);
+        assert.ok(entry.env.PATH.includes(fakeBin), `${spec.id} GUI host PATH includes fakeBin`);
+      } else {
+        assert.equal(entry.env.PATH, undefined, `${spec.id} CLI host does not inject PATH`);
+      }
+      if (spec.id === 'antigravity') {
+        assert.deepEqual(entry.tools.search_code, { eager: true });
+      }
+      // Second re-run is byte-for-byte idempotent
+      runOnce();
+      assert.equal(fs.readFileSync(spec.filePath, 'utf8'), firstRaw, `${spec.id} idempotent`);
+    }
+
+    // 2. ZCode (mcp.servers)
+    const zcodePath = path.join(home, '.zcode', 'cli', 'config.json');
+    fs.mkdirSync(path.dirname(zcodePath), { recursive: true });
+    fs.writeFileSync(
+      zcodePath,
+      JSON.stringify(
+        {
+          mcp: {
+            servers: {
+              other: { type: 'stdio', command: 'other', args: [] },
+              astrolabe: seededCustomFields('env'),
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const zcodeClient = clientsMod.getClient('zcode');
+    const zcodeLaunch = clientsMod.resolveLaunch({ context: zcodeClient.context, native: true });
+    const runZcode = () =>
+      zcodeClient
+        .plan({ home, launch: zcodeLaunch, env, pyrightPath: detectedPyright })
+        .apply()
+        .write();
+    runZcode();
+    const zcodeRaw1 = fs.readFileSync(zcodePath, 'utf8');
+    const zcodeDoc = JSON.parse(zcodeRaw1);
+    const zEntry = zcodeDoc.mcp.servers.astrolabe;
+    assert.equal(zEntry.type, 'stdio');
+    assert.equal(zEntry.command, 'astrolabe');
+    assert.equal(zEntry.disabled, false);
+    assert.equal(zEntry.timeoutSeconds, 600);
+    assert.equal(zEntry.timeout, 120000);
+    assert.deepEqual(zEntry.autoApprove, ['search_code']);
+    assert.equal(zEntry.customUserFlag, 'preserve-me');
+    assert.equal(zEntry.env.CUSTOM_USER_VAR, 'keep-me');
+    assert.equal(zEntry.env.ASTROLABE_LSP_PYTHON, userPyright);
+    assert.equal(zEntry.env.ASTROLABE_LSP_TIMEOUT, '900');
+    assert.ok(zEntry.env.PATH.includes(fakeBin));
+    runZcode();
+    assert.equal(fs.readFileSync(zcodePath, 'utf8'), zcodeRaw1, 'zcode idempotent');
+
+    // 3. OpenCode (V1 environment, V2 environment, and mcpServers env)
+    const ocClient = clientsMod.getClient('opencode');
+    const ocLaunch = clientsMod.resolveLaunch({ context: ocClient.context, native: true });
+    const ocCases = [
+      {
+        name: 'v1',
+        envKey: 'environment',
+        path: path.join(home, 'oc-v1', 'opencode.jsonc'),
+        seed: `{
+  // preserve opencode v1 comment
+  "mcp": {
+    "other": { "type": "local", "command": ["other"], "enabled": true },
+    "astrolabe": ${JSON.stringify(
+      {
+        type: 'local',
+        command: ['old'],
+        enabled: true,
+        disabled: false,
+        timeoutSeconds: 600,
+        timeout: 120000,
+        customUserFlag: 'preserve-me',
+        environment: userEnvOverrides,
+      },
+      null,
+      2,
+    )}
+  }
+}
+`,
+        pick: (doc) => doc.mcp.astrolabe,
+      },
+      {
+        name: 'v2',
+        envKey: 'environment',
+        path: path.join(home, 'oc-v2', 'opencode.jsonc'),
+        seed: `{
+  // preserve opencode v2 comment
+  "mcp": {
+    "servers": {
+      "astrolabe": ${JSON.stringify(
+        {
+          type: 'local',
+          command: ['old'],
+          disabled: false,
+          timeoutSeconds: 600,
+          timeout: 120000,
+          customUserFlag: 'preserve-me',
+          environment: userEnvOverrides,
+        },
+        null,
+        2,
+      )}
+    }
+  }
+}
+`,
+        pick: (doc) => doc.mcp.servers.astrolabe,
+      },
+      {
+        name: 'mcpServers',
+        envKey: 'env',
+        path: path.join(home, 'oc-mcp', 'opencode.json'),
+        seed: JSON.stringify(
+          {
+            mcpServers: {
+              astrolabe: seededCustomFields('env'),
+            },
+          },
+          null,
+          2,
+        ),
+        pick: (doc) => doc.mcpServers.astrolabe,
+      },
+    ];
+    for (const ocCase of ocCases) {
+      fs.mkdirSync(path.dirname(ocCase.path), { recursive: true });
+      fs.writeFileSync(ocCase.path, ocCase.seed);
+      const runOc = () =>
+        ocClient
+          .plan({ home, launch: ocLaunch, env, mcpConfigPath: ocCase.path })
+          .apply()
+          .write();
+      runOc();
+      const ocRaw1 = fs.readFileSync(ocCase.path, 'utf8');
+      if (ocCase.name !== 'mcpServers') {
+        assert.match(ocRaw1, new RegExp(`preserve opencode ${ocCase.name} comment`));
+      }
+      const ocEntry = ocCase.pick(clientsMod.parseJsonc(ocRaw1));
+      assert.equal(ocEntry.disabled, false, `opencode ${ocCase.name} disabled`);
+      assert.equal(ocEntry.timeoutSeconds, 600, `opencode ${ocCase.name} timeoutSeconds`);
+      assert.equal(ocEntry.timeout, 120000, `opencode ${ocCase.name} timeout`);
+      assert.equal(ocEntry.customUserFlag, 'preserve-me', `opencode ${ocCase.name} customUserFlag`);
+      assert.deepEqual(ocEntry[ocCase.envKey], userEnvOverrides, `opencode ${ocCase.name} env`);
+      runOc();
+      assert.equal(fs.readFileSync(ocCase.path, 'utf8'), ocRaw1, `opencode ${ocCase.name} idempotent`);
+    }
+
+    // 4. Codex & Grok TOML
+    const tomlClients = [
+      { id: 'codex', filePath: path.join(home, '.codex', 'config.toml') },
+      { id: 'grok', filePath: path.join(home, '.grok', 'config.toml') },
+    ];
+    for (const spec of tomlClients) {
+      fs.mkdirSync(path.dirname(spec.filePath), { recursive: true });
+      fs.writeFileSync(
+        spec.filePath,
+        [
+          'model = "keep-model"',
+          '',
+          '[mcp_servers.astrolabe]',
+          `# keep ${spec.id} comment`,
+          'command = "old-astrolabe"',
+          'args = ["old"]',
+          `env = { CUSTOM_USER_VAR = "keep-me", ASTROLABE_LSP_TIMEOUT = "900" }`,
+          'startup_timeout_sec = 45',
+          'tool_timeout_sec = 180',
+          'disabled = false',
+          '',
+          '[mcp_servers.astrolabe.env]',
+          `ASTROLABE_LSP_PYTHON = "${userPyright}"`,
+          'SUB_KEY = "keep-sub"',
+          '',
+          '[mcp_servers.other]',
+          'command = "other"',
+          '',
+        ].join('\n'),
+      );
+      const client = clientsMod.getClient(spec.id);
+      const launch = clientsMod.resolveLaunch({ context: client.context, native: true });
+      const runToml = () => client.plan({ home, launch, env }).apply().write();
+      runToml();
+      const toml1 = fs.readFileSync(spec.filePath, 'utf8');
+      assert.match(toml1, /model = "keep-model"/);
+      assert.match(toml1, new RegExp(`# keep ${spec.id} comment`));
+      assert.match(toml1, /command = "astrolabe"/);
+      assert.match(
+        toml1,
+        /env = \{ CUSTOM_USER_VAR = "keep-me", ASTROLABE_LSP_TIMEOUT = "900" \}/,
+      );
+      assert.match(toml1, /startup_timeout_sec = 45/);
+      assert.match(toml1, /tool_timeout_sec = 180/);
+      assert.match(toml1, /disabled = false/);
+      assert.match(toml1, /\[mcp_servers\.astrolabe\.env\]/);
+      assert.ok(toml1.includes(`ASTROLABE_LSP_PYTHON = "${userPyright}"`));
+      assert.match(toml1, /SUB_KEY = "keep-sub"/);
+      assert.match(toml1, /\[mcp_servers\.other\]\ncommand = "other"/);
+      runToml();
+      assert.equal(fs.readFileSync(spec.filePath, 'utf8'), toml1, `${spec.id} idempotent`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('run.js post-setup guidance prints unattached (on-demand) index_root note for GUI global setups only', () => {
+  const base = tmpHome();
+  try {
+    const emptyPath = path.join(base, 'empty-path');
+    fs.mkdirSync(emptyPath, { recursive: true });
+    const runCli = (args, homeDir) =>
+      spawnSync(process.execPath, [BIN, 'setup', ...args, '--home', homeDir], {
+        encoding: 'utf8',
+        env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, PATH: emptyPath },
+      });
+
+    // GUI global setup (Antigravity) -> prints unattached on-demand note
+    const homeGui = path.join(base, 'home-gui');
+    fs.mkdirSync(homeGui, { recursive: true });
+    const guiRes = runCli(['--yes', '--clients=antigravity', '--native'], homeGui);
+    assert.equal(guiRes.status, 0, guiRes.stderr + guiRes.stdout);
+    assert.match(guiRes.stdout, /unattached \(on-demand\) mode/);
+    assert.match(guiRes.stdout, /index_root/);
+
+    // CLI-only setup (Claude Code) -> omits GUI global note
+    const homeCli = path.join(base, 'home-cli');
+    fs.mkdirSync(homeCli, { recursive: true });
+    const cliRes = runCli(['--yes', '--clients=claude-code', '--native'], homeCli);
+    assert.equal(cliRes.status, 0, cliRes.stderr + cliRes.stdout);
+    assert.doesNotMatch(cliRes.stdout, /GUI global setup/);
+
+    // Project-scoped GUI setup (Antigravity --scope=project) -> omits GUI global note
+    const homeProj = path.join(base, 'home-proj');
+    const repo = path.join(base, 'repo');
+    fs.mkdirSync(homeProj, { recursive: true });
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    const projRes = runCli(
+      ['--yes', '--clients=antigravity', '--native', '--scope=project', '--project', repo],
+      homeProj,
+    );
+    assert.equal(projRes.status, 0, projRes.stderr + projRes.stdout);
+    assert.doesNotMatch(projRes.stdout, /GUI global setup/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('merge-entry.js hardening: non-plain inputs, prototype pollution, Windows Path/PATH collision, empty PATH guard, array command clone, disabled:true, --no-always-load, and OpenCode V1 enabled:false', () => {
+  // 1. Non-plain existingEntry and non-plain existingEntry[envKey]
+  const next = {
+    type: 'local',
+    command: ['astrolabe', '.'],
+    env: { PATH: '/usr/bin', ASTROLABE_LSP_TIMEOUT: '300' },
+  };
+  for (const badExisting of ['bad', 123, ['arr'], null, undefined]) {
+    const res = mergeEntryMod.mergeServerEntry(badExisting, next);
+    assert.deepEqual(res, next);
+    assert.notEqual(res.command, next.command, 'array command must be shallow-cloned');
+  }
+  const badEnvRes = mergeEntryMod.mergeServerEntry(
+    { env: 'not-an-object', disabled: true, customKey: 'keep' },
+    next,
+  );
+  assert.deepEqual(badEnvRes.env, next.env);
+  assert.equal(badEnvRes.disabled, true);
+  assert.equal(badEnvRes.customKey, 'keep');
+
+  // 2. Prototype pollution safety from JSON.parse (top-level & inside env)
+  const hostileExisting = JSON.parse(
+    '{"__proto__":{"pollutedTop":true},"constructor":{"bad":1},"prototype":{"bad":2},"safeTop":"ok","env":{"__proto__":{"pollutedEnv":true},"constructor":"bad","prototype":"bad","SAFE_ENV":"yes"}}',
+  );
+  const hostileNext = JSON.parse(
+    '{"command":"astrolabe","args":["."],"__proto__":{"pollutedNext":true},"env":{"PATH":"/usr/bin","__proto__":{"pollutedNextEnv":true}}}',
+  );
+  const safeMerged = mergeEntryMod.mergeServerEntry(hostileExisting, hostileNext);
+  assert.equal(({}).pollutedTop, undefined);
+  assert.equal(({}).pollutedEnv, undefined);
+  assert.equal(({}).pollutedNext, undefined);
+  assert.equal(({}).pollutedNextEnv, undefined);
+  assert.equal(Object.getPrototypeOf(safeMerged), Object.prototype);
+  assert.equal(Object.getPrototypeOf(safeMerged.env), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(safeMerged, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(safeMerged, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(safeMerged, 'prototype'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(safeMerged.env, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(safeMerged.env, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(safeMerged.env, 'prototype'), false);
+  assert.equal(safeMerged.safeTop, 'ok');
+  assert.equal(safeMerged.env.SAFE_ENV, 'yes');
+  assert.equal(safeMerged.env.PATH, '/usr/bin');
+
+  // 3. Windows Path vs PATH collision & empty PATH guard
+  const collapsed = mergeEntryMod.mergeServerEntry(
+    { env: { Path: 'C:\\UserBin', CUSTOM: '1' } },
+    { command: 'astrolabe', args: ['.'], env: { PATH: 'C:\\AutoBin', ASTROLABE_LSP_TIMEOUT: '300' } },
+  );
+  const pathKeys = Object.keys(collapsed.env).filter((k) => k.toLowerCase() === 'path');
+  assert.deepEqual(pathKeys, ['PATH']);
+  assert.equal(collapsed.env.PATH, 'C:\\UserBin');
+  assert.equal(collapsed.env.Path, undefined);
+  assert.equal(collapsed.env.CUSTOM, '1');
+  assert.equal(collapsed.env.ASTROLABE_LSP_TIMEOUT, '300');
+
+  // Empty existing PATH or Path must NOT overwrite non-empty next.env.PATH
+  for (const emptyExisting of [{ PATH: '' }, { Path: '' }]) {
+    const guarded = mergeEntryMod.mergeServerEntry(
+      { env: emptyExisting },
+      { command: 'astrolabe', args: ['.'], env: { PATH: '/usr/local/bin:/usr/bin' } },
+    );
+    assert.deepEqual(
+      Object.keys(guarded.env).filter((k) => k.toLowerCase() === 'path'),
+      ['PATH'],
+    );
+    assert.equal(guarded.env.PATH, '/usr/local/bin:/usr/bin');
+  }
+
+  // Sole existing Path (CLI host without next.env.PATH) preserves Path key as-is
+  const cliPathPreserved = mergeEntryMod.mergeServerEntry(
+    { env: { Path: 'C:\\OnlyUser' } },
+    { command: 'astrolabe', args: ['.'] },
+  );
+  assert.deepEqual(cliPathPreserved.env, { Path: 'C:\\OnlyUser' });
+
+  // 4. --no-always-load re-run on claude-code & antigravity preserves custom env, disabled:true, cwd, timeoutSeconds
+  const home = tmpHome();
+  try {
+    const claudePath = path.join(home, '.claude.json');
+    fs.writeFileSync(
+      claudePath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            astrolabe: {
+              type: 'stdio',
+              command: 'astrolabe',
+              args: ['.', '--context=claude-code'],
+              alwaysLoad: true,
+              disabled: true,
+              cwd: '/pinned/claude',
+              timeoutSeconds: 600,
+              env: { SECRET_KEY: 'keep-cc', ASTROLABE_LSP_TIMEOUT: '900' },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const agyPath = path.join(home, '.gemini', 'config', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(agyPath), { recursive: true });
+    fs.writeFileSync(
+      agyPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            astrolabe: {
+              command: 'astrolabe',
+              args: ['.'],
+              timeoutSeconds: 600,
+              disabled: true,
+              cwd: '/pinned/agy',
+              tools: { search_code: { eager: true } },
+              env: { SECRET_KEY: 'keep-agy', ASTROLABE_LSP_TIMEOUT: '900' },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const cc = clientsMod.getClient('claude-code');
+    cc.plan({
+      home,
+      launch: clientsMod.resolveLaunch({ context: cc.context, native: true }),
+      alwaysLoad: false,
+      env: { HOME: home, PATH: '/usr/bin' },
+    })
+      .apply()
+      .write();
+    const ccDoc = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+    assert.equal(Object.hasOwn(ccDoc.mcpServers.astrolabe, 'alwaysLoad'), false);
+    assert.equal(ccDoc.mcpServers.astrolabe.disabled, true);
+    assert.equal(ccDoc.mcpServers.astrolabe.cwd, '/pinned/claude');
+    assert.equal(ccDoc.mcpServers.astrolabe.timeoutSeconds, 600);
+    assert.deepEqual(ccDoc.mcpServers.astrolabe.env, {
+      SECRET_KEY: 'keep-cc',
+      ASTROLABE_LSP_TIMEOUT: '900',
+    });
+
+    const agy = clientsMod.getClient('antigravity');
+    agy
+      .plan({
+        home,
+        launch: clientsMod.resolveLaunch({ context: agy.context, native: true }),
+        alwaysLoad: false,
+        env: { HOME: home, PATH: '/usr/bin' },
+        pyrightPath: null,
+      })
+      .apply()
+      .write();
+    const agyDoc = JSON.parse(fs.readFileSync(agyPath, 'utf8'));
+    assert.equal(Object.hasOwn(agyDoc.mcpServers.astrolabe, 'tools'), false);
+    assert.equal(agyDoc.mcpServers.astrolabe.disabled, true);
+    assert.equal(agyDoc.mcpServers.astrolabe.cwd, '/pinned/agy');
+    assert.equal(agyDoc.mcpServers.astrolabe.timeoutSeconds, 600);
+    assert.equal(agyDoc.mcpServers.astrolabe.env.SECRET_KEY, 'keep-agy');
+    assert.equal(agyDoc.mcpServers.astrolabe.env.ASTROLABE_LSP_TIMEOUT, '900');
+
+    // 5. OpenCode V1 preserves enabled: false on re-run
+    const ocPath = path.join(home, 'opencode.jsonc');
+    fs.writeFileSync(
+      ocPath,
+      `{
+  // keep v1 disabled
+  "mcp": {
+    "astrolabe": {
+      "type": "local",
+      "command": ["old"],
+      "enabled": false,
+      "cwd": "/pinned/oc",
+      "environment": { "CUSTOM": "1" }
+    }
+  }
+}
+`,
+    );
+    const ocRes = opencodeMod.mergeOpenCodeMcpFile(ocPath, { command: 'astrolabe', args: ['.'] });
+    const ocParsed = clientsMod.parseJsonc(ocRes.text);
+    assert.equal(ocParsed.mcp.astrolabe.enabled, false);
+    assert.equal(ocParsed.mcp.astrolabe.cwd, '/pinned/oc');
+    assert.deepEqual(ocParsed.mcp.astrolabe.environment, { CUSTOM: '1' });
+    assert.deepEqual(ocParsed.mcp.astrolabe.command, ['astrolabe', '.']);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('TOML edge cases: BOM, CRLF, indented header, header #comment, # [fake], dotted keys, quoted keys, triple single-quoted multiline strings, and duplicate managedLines', () => {
+  const home = tmpHome();
+  try {
+    const launch = { command: 'astrolabe', args: ['.', '--context=codex'] };
+
+    // 1. UTF-8 BOM + CRLF + indented header + header comment + # [fake] + dotted/quoted keys
+    const bomCrlfPath = path.join(home, 'bom-crlf.toml');
+    const bomCrlf = [
+      '\uFEFF  [mcp_servers.astrolabe] # user header note',
+      '# [fake]',
+      '"command" = "old-quoted"',
+      "'args' = [\"old\"]",
+      'env.FOO = "bar"',
+      'startup_timeout_sec = 45',
+      '',
+      '[mcp_servers.astrolabe.env]',
+      'KEEP = "yes"',
+      '',
+    ].join('\r\n');
+    fs.writeFileSync(bomCrlfPath, bomCrlf);
+
+    const r1 = clientsMod.mergeCodexToml(bomCrlfPath, launch);
+    assert.equal(r1.replaced, true);
+    assert.equal(r1.text.startsWith('\uFEFF'), false, 'BOM should be stripped cleanly');
+    assert.equal((r1.text.match(/\[mcp_servers\.astrolabe\]/g) || []).length, 1);
+    assert.match(r1.text, /^  \[mcp_servers\.astrolabe\] # user header note\n/);
+    assert.match(r1.text, /# \[fake\]/);
+    assert.match(r1.text, /command = "astrolabe"/);
+    assert.match(r1.text, /args = \[".", "--context=codex"\]/);
+    assert.doesNotMatch(r1.text, /old-quoted/);
+    assert.match(r1.text, /env\.FOO = "bar"/);
+    assert.match(r1.text, /startup_timeout_sec = 45/);
+    assert.match(r1.text, /\[mcp_servers\.astrolabe\.env\]\r?\nKEEP = "yes"/);
+
+    // Re-running on written result is idempotent
+    fs.writeFileSync(bomCrlfPath, r1.text);
+    const r2 = clientsMod.mergeCodexToml(bomCrlfPath, launch);
+    assert.equal(r2.text, r1.text);
+
+    // 2. Earlier table with triple single-quoted string containing [mcp_servers.astrolabe] MUST NOT false-match
+    const tripleLiteralPath = path.join(home, 'triple-literal.toml');
+    const withEarlierLiteral = [
+      '[mcp_servers.other]',
+      "doc = '''",
+      '[mcp_servers.astrolabe]',
+      'command = "inside-literal-do-not-touch"',
+      "'''",
+      '',
+      '[mcp_servers.astrolabe]',
+      'command = "real-old"',
+      'args = ["old"]',
+      'tool_timeout_sec = 99',
+      '',
+    ].join('\n');
+    fs.writeFileSync(tripleLiteralPath, withEarlierLiteral);
+
+    const found = mergeEntryMod.findTomlSection(withEarlierLiteral, 'mcp_servers.astrolabe');
+    assert.ok(found);
+    assert.ok(
+      withEarlierLiteral.slice(found.bodyStart, found.sectionEnd).includes('real-old'),
+      'findTomlSection must skip [mcp_servers.astrolabe] inside earlier triple single-quoted string',
+    );
+
+    const litRes = clientsMod.mergeCodexToml(tripleLiteralPath, launch);
+    assert.equal(litRes.replaced, true);
+    assert.match(litRes.text, /command = "inside-literal-do-not-touch"/);
+    assert.match(litRes.text, /command = "astrolabe"/);
+    assert.doesNotMatch(litRes.text, /real-old/);
+    assert.match(litRes.text, /tool_timeout_sec = 99/);
+
+    // When ONLY the triple single-quoted literal mentions [mcp_servers.astrolabe], append a new real table
+    const onlyLiteralPath = path.join(home, 'only-literal.toml');
+    const onlyLiteral = [
+      '[mcp_servers.other]',
+      "doc = '''",
+      '[mcp_servers.astrolabe]',
+      'command = "inside-literal-only"',
+      "'''",
+      '',
+    ].join('\n');
+    fs.writeFileSync(onlyLiteralPath, onlyLiteral);
+    assert.equal(mergeEntryMod.findTomlSection(onlyLiteral, 'mcp_servers.astrolabe'), null);
+    const appended = clientsMod.mergeCodexToml(onlyLiteralPath, launch);
+    assert.equal(appended.replaced, false);
+    assert.match(appended.text, /command = "inside-literal-only"/);
+    assert.match(appended.text, /\[mcp_servers\.astrolabe\]\ncommand = "astrolabe"/);
+
+    // 3. Duplicate keys in managedLines emit the final value in both empty and missing-key paths
+    assert.equal(
+      mergeEntryMod.mergeTomlSection('', [
+        'command = "first"',
+        'args = ["a"]',
+        'command = "final"',
+      ]),
+      'command = "final"\nargs = ["a"]',
+    );
+    assert.equal(
+      mergeEntryMod.mergeTomlSection('startup_timeout_sec = 30\n', [
+        'command = "first"',
+        'args = ["a"]',
+        'command = "final"',
+      ]),
+      'command = "final"\nargs = ["a"]\nstartup_timeout_sec = 30',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('lsp-env.js hardening: omit empty PATH, trailing slash dedup, Windows case-insensitive path & Conda Scripts, and whichOnPath option forwarding', () => {
+  // 1. Never emit PATH: "" when no dirs exist
+  const noPath = lspEnvMod.buildGuiLspEnv({}, { existsFn: () => false, home: '/none', platform: 'linux' });
+  assert.equal(Object.hasOwn(noPath, 'PATH'), false);
+  assert.deepEqual(noPath, { ASTROLABE_LSP_TIMEOUT: '300' });
+
+  // 2. Trailing slash dedup preserving bare / and C:\
+  const posixDedup = lspEnvMod.buildGuiLspEnv(
+    { PATH: '/:/usr/local/bin/:/usr/bin' },
+    {
+      extraPathDirs: ['///', '/usr/local/bin', '/opt/homebrew/bin/'],
+      existsFn: () => true,
+      platform: 'darwin',
+    },
+  );
+  assert.equal(posixDedup.PATH, '/:/usr/local/bin/:/usr/bin:/opt/homebrew/bin/');
+
+  const winDedup = lspEnvMod.buildGuiLspEnv(
+    { path: 'C:\\;C:\\Tools\\;C:/Other/' },
+    {
+      extraPathDirs: ['c:\\\\', 'c:\\tools', 'C:\\Other', 'C:\\Users\\a\\.cargo\\bin'],
+      existsFn: () => true,
+      platform: 'win32',
+    },
+  );
+  assert.equal(winDedup.PATH, 'C:\\;C:\\Tools\\;C:/Other/;C:\\Users\\a\\.cargo\\bin');
+
+  // 3. Windows detectPyright checks miniconda3\Scripts and anaconda3\Scripts
+  const winDirs = lspEnvMod.pyrightCandidateDirs('C:\\Users\\a', {}, 'win32');
+  assert.ok(winDirs.includes('C:\\Users\\a\\miniconda3\\Scripts'));
+  assert.ok(winDirs.includes('C:\\Users\\a\\anaconda3\\Scripts'));
+
+  assert.equal(
+    lspEnvMod.detectPyright(
+      { PATH: '' },
+      {
+        existsFn: (p) => p === 'C:\\Users\\a\\miniconda3\\Scripts\\pyright-langserver.cmd',
+        home: 'C:\\Users\\a',
+        platform: 'win32',
+      },
+    ),
+    'C:\\Users\\a\\miniconda3\\Scripts\\pyright-langserver.cmd',
+  );
+
+  // 4. detectPyright forwards { platform, existsFn } to default whichOnPath
+  assert.equal(
+    lspEnvMod.detectPyright(
+      { path: 'C:\\PyTools' },
+      {
+        existsFn: (p) => p === 'C:\\PyTools\\pyright-langserver.exe',
+        home: 'C:\\Users\\a',
+        platform: 'win32',
+      },
+    ),
+    'C:\\PyTools\\pyright-langserver.exe',
+  );
+
+  // 5. Direct whichOnPath POSIX vs Windows tests
+  assert.equal(
+    lspEnvMod.whichOnPath(
+      'pyright-langserver',
+      { PATH: '/opt/bin:/usr/bin' },
+      { platform: 'linux', existsFn: (p) => p === '/usr/bin/pyright-langserver' },
+    ),
+    '/usr/bin/pyright-langserver',
+  );
+  assert.equal(
+    lspEnvMod.whichOnPath(
+      'pyright-langserver',
+      { path: 'C:\\Bin1;C:\\Bin2', PATHEXT: '.EXE;.CMD' },
+      { platform: 'win32', existsFn: (p) => p === 'C:\\Bin2\\pyright-langserver.CMD' },
+    ),
+    'C:\\Bin2\\pyright-langserver.CMD',
+  );
+});
+
+test('run.js formatEntryPreview redacts non-PATH/non-ASTROLABE env secrets without modifying disk output', () => {
+  const jsonPreview = runMod.formatEntryPreview({
+    entry: {
+      command: 'astrolabe',
+      args: ['.'],
+      env: {
+        PATH: '/usr/bin',
+        ASTROLABE_LSP_TIMEOUT: '300',
+        ASTROLABE_LSP_PYTHON: '/opt/pyright',
+        OPENAI_API_KEY: 'sk-super-secret',
+      },
+    },
+  });
+  assert.match(jsonPreview, /"PATH": "\/usr\/bin"/);
+  assert.match(jsonPreview, /"ASTROLABE_LSP_TIMEOUT": "300"/);
+  assert.match(jsonPreview, /"ASTROLABE_LSP_PYTHON": "\/opt\/pyright"/);
+  assert.match(jsonPreview, /"OPENAI_API_KEY": "\[redacted\]"/);
+  assert.doesNotMatch(jsonPreview, /sk-super-secret/);
+
+  const ocPreview = runMod.formatEntryPreview({
+    entry: {
+      type: 'local',
+      command: ['astrolabe', '.'],
+      environment: {
+        ASTROLABE_CACHE_MB: '512',
+        GITHUB_TOKEN: 'ghp-secret-token',
+      },
+    },
+  });
+  assert.match(ocPreview, /"ASTROLABE_CACHE_MB": "512"/);
+  assert.match(ocPreview, /"GITHUB_TOKEN": "\[redacted\]"/);
+  assert.doesNotMatch(ocPreview, /ghp-secret-token/);
+
+  const tomlPreview = runMod.formatEntryPreview({
+    text: [
+      '[mcp_servers.astrolabe]',
+      'command = "astrolabe"',
+      'args = ["."]',
+      'env = { ASTROLABE_LSP_TIMEOUT = "600", SECRET_TOKEN = "tok-123" }',
+      'env.PRIVATE_KEY = "priv-456"',
+      '',
+    ].join('\n'),
+  });
+  assert.match(tomlPreview, /ASTROLABE_LSP_TIMEOUT = "600"/);
+  assert.match(tomlPreview, /SECRET_TOKEN = "\[redacted\]"/);
+  assert.match(tomlPreview, /env\.PRIVATE_KEY = "\[redacted\]"/);
+  assert.doesNotMatch(tomlPreview, /tok-123/);
+  assert.doesNotMatch(tomlPreview, /priv-456/);
+
+  // End-to-end CLI run redacts stdout preview while preserving real secret on disk
+  const home = tmpHome();
+  try {
+    const emptyPath = path.join(home, 'empty');
+    fs.mkdirSync(emptyPath, { recursive: true });
+    const claudePath = path.join(home, '.claude.json');
+    fs.writeFileSync(
+      claudePath,
+      JSON.stringify({
+        mcpServers: {
+          astrolabe: {
+            command: 'old',
+            args: ['.'],
+            env: { MY_SECRET_TOKEN: 'real-secret-value', ASTROLABE_LSP_TIMEOUT: '900' },
+          },
+        },
+      }),
+    );
+    const res = spawnSync(
+      process.execPath,
+      [BIN, 'setup', '--yes', '--clients=claude-code', '--native', '--home', home],
+      { encoding: 'utf8', env: { ...process.env, HOME: home, PATH: emptyPath } },
+    );
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /"MY_SECRET_TOKEN": "\[redacted\]"/);
+    assert.match(res.stdout, /"ASTROLABE_LSP_TIMEOUT": "900"/);
+    assert.doesNotMatch(res.stdout, /real-secret-value/);
+    const written = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+    assert.equal(written.mcpServers.astrolabe.env.MY_SECRET_TOKEN, 'real-secret-value');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('empty / whitespace / BOM-only JSON and JSONC config files are treated as empty objects while invalid JSON still throws', () => {
+  const home = tmpHome();
+  try {
+    const emptyPath = path.join(home, 'empty-bin');
+    fs.mkdirSync(emptyPath, { recursive: true });
+    const launch = { command: 'astrolabe', args: ['.'] };
+
+    // 1. Antigravity real-world case: 0-byte ~/.gemini/config/mcp_config.json
+    const agyMcp = path.join(home, '.gemini', 'config', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(agyMcp), { recursive: true });
+    fs.writeFileSync(agyMcp, '');
+    const res = spawnSync(
+      process.execPath,
+      [BIN, 'setup', '--yes', '--clients=antigravity', '--native', '--home', home],
+      { encoding: 'utf8', env: { ...process.env, HOME: home, PATH: emptyPath } },
+    );
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const agyWritten = JSON.parse(fs.readFileSync(agyMcp, 'utf8'));
+    assert.equal(agyWritten.mcpServers.astrolabe.command, 'astrolabe');
+    assert.deepEqual(agyWritten.mcpServers.astrolabe.args, ['.']);
+    assert.equal(agyWritten.mcpServers.astrolabe.timeoutSeconds, 300);
+
+    // 2. BOM + whitespace in mergeJsonMcpFile succeeds, while malformed JSON still throws
+    const bomWsMcp = path.join(home, 'bom-ws.json');
+    fs.writeFileSync(bomWsMcp, '\uFEFF  \n\t ');
+    const merged = clientsMod.mergeJsonMcpFile(bomWsMcp, { command: 'astrolabe', args: ['.'] });
+    assert.equal(merged.doc.mcpServers.astrolabe.command, 'astrolabe');
+
+    const brokenJson = path.join(home, 'broken.json');
+    fs.writeFileSync(brokenJson, '{broken');
+    assert.throws(() => clientsMod.mergeJsonMcpFile(brokenJson, { command: 'astrolabe', args: ['.'] }));
+
+    // 3. ZCode, OpenCode, Cursor permissions.json, and hook-strip targets handle 0-byte files cleanly
+    const zcodePath = path.join(home, 'zcode.json');
+    fs.writeFileSync(zcodePath, '');
+    const zcodeRes = clientsMod.mergeZcodeConfigFile(zcodePath, launch);
+    assert.equal(zcodeRes.doc.mcp.servers.astrolabe.command, 'astrolabe');
+
+    const ocPath = path.join(home, 'opencode.jsonc');
+    fs.writeFileSync(ocPath, '\uFEFF  \n');
+    const ocRes = clientsMod.mergeOpenCodeMcpFile(ocPath, launch);
+    const ocParsed = clientsMod.parseJsonc(ocRes.text);
+    assert.deepEqual(ocParsed.mcp.astrolabe.command, ['astrolabe', '.']);
+
+    const cursorPerm = path.join(home, '.cursor', 'permissions.json');
+    fs.mkdirSync(path.dirname(cursorPerm), { recursive: true });
+    fs.writeFileSync(cursorPerm, '');
+    const allowCheck = clientsMod.checkCursorAllowlist(home);
+    assert.equal(allowCheck.status, 'empty');
+    const permMerged = clientsMod.mergeCursorPermissions(home);
+    assert.ok(permMerged.doc.mcpAllowlist.includes('astrolabe:find_symbol'));
+
+    for (const [name, fn] of [
+      ['claude-hooks.json', clientsMod.stripClaudeCodeHooksSettings],
+      ['cursor-hooks.json', clientsMod.stripCursorHooksFile],
+      ['codebuddy-hooks.json', clientsMod.stripCodebuddyHooksSettings],
+      ['grok-hooks.json', clientsMod.stripGrokHooksFile],
+    ]) {
+      const p = path.join(home, name);
+      fs.writeFileSync(p, ' \n');
+      const stripped = fn(p);
+      assert.equal(stripped.skipped, true, `${name} should skip cleanly`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('mergeServerEntry and OpenCode v1/v2/mcpServers preserve boolean enabled', () => {
+  const home = tmpHome();
+  try {
+    const launch = { command: 'astrolabe', args: ['.'] };
+
+    // Direct mergeServerEntry symmetry with disabled
+    const preservedFalse = mergeEntryMod.mergeServerEntry(
+      { command: 'old', args: ['.'], enabled: false },
+      { command: 'astrolabe', args: ['.'] },
+    );
+    assert.equal(preservedFalse.enabled, false);
+
+    const preservedTrue = mergeEntryMod.mergeServerEntry(
+      { command: 'old', args: ['.'], enabled: true },
+      { command: 'astrolabe', args: ['.'] },
+    );
+    assert.equal(preservedTrue.enabled, true);
+
+    const explicitNextWins = mergeEntryMod.mergeServerEntry(
+      { command: 'old', args: ['.'], enabled: false },
+      { command: 'astrolabe', args: ['.'], enabled: true },
+    );
+    assert.equal(explicitNextWins.enabled, true);
+
+    // OpenCode V2
+    const ocV2 = path.join(home, 'opencode-v2.jsonc');
+    fs.writeFileSync(
+      ocV2,
+      JSON.stringify({
+        mcp: {
+          servers: {
+            astrolabe: { type: 'local', command: ['old'], enabled: false },
+          },
+        },
+      }),
+    );
+    const v2Res = opencodeMod.mergeOpenCodeMcpFile(ocV2, launch);
+    assert.equal(v2Res.format, 'v2');
+    assert.equal(v2Res.entry.enabled, false);
+    assert.equal(clientsMod.parseJsonc(v2Res.text).mcp.servers.astrolabe.enabled, false);
+
+    // OpenCode mcpServers
+    const ocMcpServers = path.join(home, 'opencode-mcp-servers.jsonc');
+    fs.writeFileSync(
+      ocMcpServers,
+      JSON.stringify({
+        mcpServers: {
+          astrolabe: { command: 'old', args: ['.'], enabled: false },
+        },
+      }),
+    );
+    const mcpServersRes = opencodeMod.mergeOpenCodeMcpFile(ocMcpServers, launch);
+    assert.equal(mcpServersRes.format, 'mcpServers');
+    assert.equal(mcpServersRes.entry.enabled, false);
+    assert.equal(clientsMod.parseJsonc(mcpServersRes.text).mcpServers.astrolabe.enabled, false);
+
+    // OpenCode V1 still preserves enabled: false
+    const ocV1 = path.join(home, 'opencode-v1.jsonc');
+    fs.writeFileSync(
+      ocV1,
+      JSON.stringify({
+        mcp: {
+          astrolabe: { type: 'local', command: ['old'], enabled: false },
+        },
+      }),
+    );
+    const v1Res = opencodeMod.mergeOpenCodeMcpFile(ocV1, launch);
+    assert.equal(v1Res.format, 'v1');
+    assert.equal(v1Res.entry.enabled, false);
+    assert.equal(clientsMod.parseJsonc(v1Res.text).mcp.astrolabe.enabled, false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('comment-only JSONC merges cleanly while malformed JSONC still throws', () => {
+  const home = tmpHome();
+  try {
+    const launch = { command: 'astrolabe', args: ['.'] };
+
+    assert.deepEqual(clientsMod.parseJsonc('// user note\n'), {});
+    assert.deepEqual(clientsMod.parseJsonc('\uFEFF/* block comment */\n// line comment\n'), {});
+
+    const commentOnly = path.join(home, 'comment-only.jsonc');
+    fs.writeFileSync(commentOnly, '// user note\n/* block { brace */\n');
+    const res = opencodeMod.mergeOpenCodeMcpFile(commentOnly, launch);
+    const parsed = clientsMod.parseJsonc(res.text);
+    assert.deepEqual(parsed.mcp.astrolabe.command, ['astrolabe', '.']);
+    assert.equal(parsed.mcp.astrolabe.enabled, true);
+
+    const malformed = path.join(home, 'malformed.jsonc');
+    fs.writeFileSync(malformed, '// user note\n{ broken');
+    assert.throws(() => opencodeMod.mergeOpenCodeMcpFile(malformed, launch), /not valid JSON\/JSONC/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('removeAstrolabeFromDisabled treats 0-byte and BOM+whitespace disabled.json as skipped no-op', () => {
+  const home = tmpHome();
+  try {
+    const emptyDisabled = path.join(home, 'empty-disabled.json');
+    fs.writeFileSync(emptyDisabled, '');
+    assert.deepEqual(cursorMod.removeAstrolabeFromDisabled(emptyDisabled), {
+      filePath: emptyDisabled,
+      skipped: true,
+      changed: false,
+      doc: null,
+    });
+
+    const bomWsDisabled = path.join(home, 'bom-ws-disabled.json');
+    fs.writeFileSync(bomWsDisabled, '\uFEFF  \n\t ');
+    assert.deepEqual(cursorMod.removeAstrolabeFromDisabled(bomWsDisabled), {
+      filePath: bomWsDisabled,
+      skipped: true,
+      changed: false,
+      doc: null,
+    });
+
+    const brokenDisabled = path.join(home, 'broken-disabled.json');
+    fs.writeFileSync(brokenDisabled, '{broken');
+    assert.throws(() => cursorMod.removeAstrolabeFromDisabled(brokenDisabled));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('redactTomlPreviewBlock handles braces in trailing comments and quoted values', () => {
+  const input = [
+    '[mcp_servers.astrolabe]',
+    'env = { TOKEN = "secret", PATH = "/usr/bin" } # {keep}',
+    'env = { TOKEN = "val}with}braces", ASTROLABE_LSP_TIMEOUT = "300" } # note }',
+    "env = { TOKEN = 'lit}brace', PATH = \"/usr/bin\" } # {keep}",
+  ].join('\n');
+
+  const out = runMod.redactTomlPreviewBlock(input);
+  assert.equal(
+    out,
+    [
+      '[mcp_servers.astrolabe]',
+      'env = { TOKEN = "[redacted]", PATH = "/usr/bin" } # {keep}',
+      'env = { TOKEN = "[redacted]", ASTROLABE_LSP_TIMEOUT = "300" } # note }',
+      'env = { TOKEN = "[redacted]", PATH = "/usr/bin" } # {keep}',
+    ].join('\n'),
+  );
+});
+
