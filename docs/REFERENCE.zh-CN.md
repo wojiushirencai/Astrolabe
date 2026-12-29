@@ -1,6 +1,6 @@
 # Astrolabe AI 参考手册（中文）
 
-本页收纳原 README 中的详细内容：工具速查、进阶配置、环境变量、语言矩阵、质量契约、开发命令。英文概览见 [README.md](../README.md)，安装见 [INSTALL_GUIDE.md](INSTALL_GUIDE.md)，Hook 见 [HOOKS.md](HOOKS.md)，性能口径见 [PERFORMANCE.md](PERFORMANCE.md)。
+本页收纳原 README 中的详细内容：工具速查、进阶配置、环境变量、语言矩阵、质量契约、开发命令。英文概览见 [README.md](../README.md)，安装见 [INSTALL_GUIDE.md](INSTALL_GUIDE.md)，旧版 Hook 迁移见 [HOOKS.md](HOOKS.md)，性能口径见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 ## 一、工具速查（7 个）
 
@@ -17,24 +17,37 @@ Astrolabe 向 AI 固定暴露 7 个工具（v0.12.0 起；此前的调用图、�
 | `get_languages` | — | **代码库盘点**：统计语言种类、文件数与代码行数，并标注 LSP 状态；报告索引覆盖：未进索引的文件按原因计数，有语法错误的文件仍在索引里，按两类计数：其他语法错误（索引可能不完整，符号可能缺失），以及 C/C++/Objective-C 里预处理/宏导致的语法错误（启发式判断，符号基本完整）；≤10 个时逐个列出类别和首个错误的行号与该行片段，>10 个时给出 Markdown 报告 `<仓库>/.astrolabe/coverage-report.md` 的绝对路径（含类别列，其他语法错误在前），不支持语言的文件只按扩展名汇总。 |
 
 
-默认 `tools/list` 只声明各工具的常用参数：`query`、`path_filter`、`include_body`、`case_sensitive`、`skip_comments`、`aggregate`、`symbol`、`path`、`line`、`task_description`（多仓工作区另加 `root`）。表中其余参数（如 `offset`、`group`、`exclude`、`count_only`、`dry_run_rename`）以及 `regex`、`kind`、`depth`、`substring`、`context_lines`、`dedup`、`character`、`severity`、`page`、`budget_tokens` 不在声明里，但照常接受；设 `ASTROLABE_FULL_SCHEMA=1` 可全部声明。`find_references` 的 `path` 可省略，由索引按符号定义推断。
+默认 `tools/list` 只声明各工具的常用参数：`query`、`path_filter`、`include_body`、`case_sensitive`、`skip_comments`、`aggregate`、`regex`、`exclude`、`offset`、`page`、`symbol`、`path`、`line`、`dry_run_rename`、`kind`、`substring`、`dedup`、`lsp`、`task_description`、`index_root`（多仓工作区另加 `root`）。表中其余参数（`count_only`、`group`）以及 `budget_tokens`、`depth`、`agent_id`、`context_lines`、`character`、`severity`（以及单仓模式下的 `root`）不在声明里，但照常接受；设 `ASTROLABE_FULL_SCHEMA=1` 可全部声明。`find_references` 的 `path` 可省略，由索引按符号定义推断。
 
 ## 二、进阶配置与运行细节
 
 ### 1. 仓库定位逻辑
-启动时按以下顺序判定要索引的仓库根目录：
-1. **显式指定优先**：CLI 位置参数（如 `astrolabe /path/to/repo`）或环境变量 `ASTROLABE_ROOT`。用户明确给出的路径直接采用，不做任何拦截；目录里装了多个子项目时，最多提醒一句，不替用户做主。
-2. **默认 `.` 时，先向上找**：从当前目录一路向上找最近的 `.git`（支持普通目录、worktree、submodule）或 `.serena/project.yml`，找到即为仓库根——哪怕你是在仓库深处的子目录里启动，也能正确解析到仓库根。
-3. **向上找不到，再看脚下**：比如在一个普通的非 git 目录里启动。此时检查当前目录的**直接子目录**里有没有 `.git`，也就是“一个目录装了多个项目”的情况——命中则进入多项目模式（见下一节）。
-4. **都不沾边，数数把关**：子目录里也没有 `.git` 时，清点当前目录的文件数量。不超过 2 万个，当作普通目录正常索引；超过 2 万个则**拒绝启动**，并打印两条出路：进入具体项目目录再启动，或用 `ASTROLABE_ROOT` 显式指定。上限可用 `ASTROLABE_MAX_ROOT_FILES` 调整。
+Astrolabe **只索引 git 仓库和用 `.astrolabe/project.yml` 声明的项目**。一个目录能不能索引，按以下顺序判断（启动、显式路径、工具调用的 `index_root`、多项目父目录都用这一套）：
+1. **在 git 仓库里**：它自身或某个上级目录含 `.git`（普通目录，或 worktree / submodule 的 `.git` 文件），并且这个 `.git` 不在用户主目录 `$HOME`（放 dotfiles 的 `~/.git` 不算）→ 能索引。
+2. **下面装着 git 仓库**：否则，它的直接子目录里有 `.git`（以 `.` 开头的目录不算）时，它本身**不能**索引——哪怕带着 `.astrolabe/project.yml` 或 `.serena/project.yml`——改为服务这些子仓库。
+3. **用项目文件声明**：否则，从它向上找最近的 `.astrolabe/project.yml`（目前只看文件是否存在），找到就能索引。为兼容 Serena，`.serena/project.yml` 同样认可。项目文件所在的目录如果自己装着子 git 仓库，这个项目文件不算数——例如在“非 git 工作区/docs”里启动，不会把整个工作区当成一个项目。只有空的 `.astrolabe/` 或 `.serena/` 目录不算——Astrolabe 会在每个建过索引的目录下自动创建 `.astrolabe/` 存放索引。
+4. **都不沾边**：不能索引。
 
-**为什么要立这些规矩？** 很多人把项目集中放在一个“收纳目录”里（比如 ~/Projects 装了十几个仓库）。旧版本在这种目录里启动，会把整个目录当成一个巨型仓库去索引。开发过程中的一次内部观察是：一个约 35 万文件的目录占用了约 5 GB 内存（无公开记录，仅作背景说明）。现在启动时会先判断仓库根，文件数超过上限（默认 2 万）则拒绝启动并提示。
+启动时按以下顺序判定要索引的仓库根目录：
+1. **显式指定优先**：CLI 位置参数（如 `astrolabe /path/to/repo`）或环境变量 `ASTROLABE_ROOT`。路径能索引（包括仓库里的子目录）时直接采用，不向上找、不做文件数拦截；目录里还装了子仓库时，最多提醒一句，不替用户做主。路径不能索引时，看它的直接子目录：恰好 1 个子仓库就直接索引它，2 个及以上进入多项目模式，一个都没有则**拒绝启动**。
+2. **默认 `.` 时，git 优先，先向上找 `.git`**：从当前目录一路向上找最近的 `.git`，找到即为仓库根——哪怕你是在仓库深处的子目录里启动，也能正确解析到仓库根。仓库内部子目录里的 `.astrolabe/project.yml` 不会把仓库拆开。
+3. **向上没有 git，再看脚下**：检查当前目录的**直接子目录**里有没有 `.git`：恰好 1 个就直接索引那个子仓库；2 个及以上就是“一个目录装了多个项目”，进入多项目模式（见下一节）。当前目录即使有项目文件也照此处理，不会把整个目录当成一个大项目。
+4. **周围都没有 git，再认项目文件**：按上面第 3 条找到的 `.astrolabe/project.yml`（或 `.serena/project.yml`）所在目录即为项目根。
+5. **都不沾边，拒绝启动**：不再把当前目录当普通目录索引。文件数超过 2 万（`ASTROLABE_MAX_ROOT_FILES` 可调）时提示“文件太多”，否则提示“不是 git 仓库”；两种情况都**拒绝启动**（退出码 2），并给出出路：进入具体仓库目录再启动、在该目录执行 `git init`、用 `.astrolabe/project.yml` 声明非 git 项目，或用 `ASTROLABE_ROOT` 指定一个仓库。
+
+向上找到的 `.git` 或项目文件如果在当前目录的**上层**，且那一层是用户主目录或文件数超过上限，会被忽略（日志里有 warn）：被忽略的 `.git` 之下还有更近的项目文件时改用它；否则只按当前目录自身判定——下面有子仓库就服务子仓库，没有就按当前目录索引（文件数超限仍拒绝）。
+
+**工具调用里的 `index_root` 用同一套判定**：传入的目录不能索引（且不在某个已激活索引的范围内）时，工具直接返回错误，列出它下面的直接子仓库（最多 20 个），请改传其中一个；不会为它创建会话，也不会建索引。只有 `.astrolabe/project.yml`、没有 git 的目录照常可以传入。
+
+**逃生开关**：设 `ASTROLABE_ALLOW_NON_GIT_ROOT=1` 恢复旧行为——`.` 下不能索引、文件数不超限的目录照常当普通目录索引；显式路径总是按原样索引（不改成子仓库或多项目模式）；`index_root` 也可以指向任意目录。启动时读取一次。
+
+**为什么要立这些规矩？** 很多人把项目集中放在一个“收纳目录”里（比如 ~/Projects 装了十几个仓库）。旧版本在这种目录里启动，会把整个目录当成一个巨型仓库去索引。开发过程中的一次内部观察是：一个约 35 万文件的目录占用了约 5 GB 内存（无公开记录，仅作背景说明）。后来又遇到一个非 git 工作区（几个子仓库，外加一个装了 25 个 git worktree、约 12 万源码文件的非 git 目录）被整体建了索引，进程物理内存峰值约 6.2 GB。所以现在既不在 git 仓库里、也没用 `.astrolabe/project.yml` 声明的目录一律不建索引。
 
 > **安全机制**：每条工具输出第一行均包含 `index_root: /abs/path`。当路径与当前正在编辑的仓库不匹配时，智能体会明确收到提示，会明确收到提示。传入不存在的目录会直接报错退出，不会静默索引错地方。
 
 ### 2. 多项目目录：用到哪个子项目，就索引哪个
 检测到当前目录装着多个 git 子项目时（上一节的第 3 步），Astrolabe 绝不建“大而全”的总索引：
-- **启动零负担**：不为父目录建任何总索引，启动瞬间完成。
+- **启动零负担**：不为父目录建任何总索引，启动瞬间完成。父目录本身不能索引时（不在 git 仓库里；带 `.astrolabe/project.yml` 或 `.serena/project.yml` 也一样），之后也永远不会为它建索引或唤醒它：`index_root` 指向父目录或其中的非 git 子目录（例如装 worktree 的目录）会直接报错并列出可选的子仓库。
 - **用到才建，建在子项目自己家里**：AI 的提问或操作涉及到某个子项目时，才临时为**那个子项目**建索引；索引缓存文件也放在子项目自己的目录里，父目录不会堆积任何索引数据。
 - **来得快，让得也快**：同一时刻最多 3 个子项目保持“活跃”（最久没用的会让位）；一个子项目 5 分钟没人用，就自动释放干净——文件监听、缓存、语言服务器全部停掉。下次再用，秒级热身恢复，不必从头建起。
 - **指代不清就问，绝不猜**：AI 的提问同时提到两个子项目、说不清要哪个时，工具会返回子项目清单让 AI 自己挑。
@@ -51,12 +64,13 @@ Astrolabe 向 AI 固定暴露 7 个工具（v0.12.0 起；此前的调用图、�
 
 ### 4. 环境变量速查表
 
-按主题聚拢排列：仓库定位与多项目 → 客户端与输出 → 索引更新与缓存 → 语言服务器与拦截 → 日志。
+按主题聚拢排列：仓库定位与多项目 → 客户端与输出 → 索引更新与缓存 → 语言服务器与防循环 → 日志。
 
 | 环境变量 | 作用说明 | 默认值 |
 |---|---|---|
 | `ASTROLABE_ROOT` | 指定被索引仓库的根目录 | `.` (自动探测) |
-| `ASTROLABE_MAX_ROOT_FILES` | 非 git 目录建索引的文件数上限，超过则拒绝启动并提示 | `20000` |
+| `ASTROLABE_MAX_ROOT_FILES` | 从 `.` 启动时的文件数上限：当前目录不能索引且没有子仓库时，超过则以“文件太多”拒绝启动（未超过也会以“不是 git 仓库”拒绝）；上级仓库或项目文件所在目录超过该上限时不采用它 | `20000` |
+| `ASTROLABE_ALLOW_NON_GIT_ROOT` | 设为 `1`（或 `true` / `yes` / `on`）时允许索引既不在 git 仓库里、也没有 `.astrolabe/project.yml` 的目录，恢复旧行为：`.` 下这类小目录照常索引，显式路径按原样索引，`index_root` 可指向任意目录 | 关闭 |
 | `ASTROLABE_RESIDENT_ROOTS` | 多项目目录下同时保持活跃的子项目数上限 | `3` |
 | `ASTROLABE_IDLE_EVICT_SECS` | 多项目模式下子项目闲置多少秒后自动释放 | `300` |
 | `ASTROLABE_CONTEXT` | 指定客户端模式（`default` / `claude-code` / `cursor` / `codex` / `readonly`） | `default` |
@@ -79,13 +93,9 @@ Astrolabe 向 AI 固定暴露 7 个工具（v0.12.0 起；此前的调用图、�
 | `ASTROLABE_SEARCH_REPEAT_WINDOW_SECS` | 上述重复查询的滑动窗口秒数；`0` 关闭重复拦截 | `600` |
 | `ASTROLABE_SEARCH_RATE_MAX` | 防循环：窗口内搜索工具（`search_code` + `find_symbol`）总调用次数超过该值后，在结果末尾追加循环警告（仍正常返回结果；`0` 关闭） | `300` |
 | `ASTROLABE_SEARCH_RATE_WINDOW_SECS` | 上述总频率的滑动窗口秒数；`0` 关闭频率告警 | `600` |
-| `ASTROLABE_SLICE_READ_MAX` | 切片精读最大行数：带 `limit ≤ N` 的 Read 调用视为切片读 | `200` |
-| `ASTROLABE_SLICE_READ_THRESHOLD` | 连续切片读提醒阈值：连续 N 次切片读且期间无任何 Astrolabe 工具调用时触发 deny | `10` |
-| `ASTROLABE_READ_THRESHOLD` | 连续全文件 Read 调用 deny 阈值（达到该次数触发拦截） | `3` |
-| `ASTROLABE_GREP_THRESHOLD` | 连续 Grep/shell 文本搜索 deny 阈值（soft 模式；`1` ≈ 首次即拦） | `3` |
-| `ASTROLABE_DENY_TEXT_SEARCH` | 硬禁用宿主 Grep / Glob / shell 文本搜索（`true`/`1`/`yes`/`on`）；开启后首次即 deny，覆盖 soft 阈值。多进程/多客户端可在各自 mcp.json `env` 中分别配置 | 关闭 |
-| `ASTROLABE_DENY_SILENCE_SECS` | deny 后静默窗口秒数（窗口内 hook 放行，不累计计数） | `15` |
 | `RUST_LOG` | 日志级别（`error` / `warn` / `info` / `debug`） | `info` |
+
+> **旧版 Hook 升级清理**：防漂移 PreToolUse Hook 及已废弃的 `ASTROLABE_SLICE_READ_*` / `ASTROLABE_READ_THRESHOLD` / `ASTROLABE_GREP_THRESHOLD` / `ASTROLABE_DENY_*` / `ASTROLABE_HOOK_*` 环境变量已移除。从旧版升级后运行 `astrolabe setup`（或 `astrolabe setup --remove-hooks`）可自动清理各客户端遗留的 Astrolabe hooks 并保留其它第三方 hooks，详见 [HOOKS.md](HOOKS.md)。
 
 ### 5. 索引缓存与增量更新
 - **哈希增量缓存**：解析结果按内容哈希持久化于被索引仓库下的 `.astrolabe/` 目录（自动写入 `.gitignore`，不污染版本控制）。未变更的文件二次索引时跳过语法解析，冷启动 1.0 秒、热启动 0.1 秒。
@@ -194,7 +204,7 @@ cargo run --release --example index_bench -- <repo>  # 测试任意指定仓库�
 
 ## 五、致谢与技术渊源
 
-Astrolabe 的设计受 **[Serena](https://github.com/oraios/serena)** 与 **[OpenVisio](https://github.com/syntaxPriest/openvisio-oss)** 启发（三级提示词范式、多客户端兼容性对齐、PreToolUse 拦截思路；目录级聚合、多跳邻域、中心性热点这几类算法思想，实现保留在 core 中、不再作为 MCP 工具暴露）。具体借鉴点见 [NOTICE](../NOTICE)。
+Astrolabe 的设计受 **[Serena](https://github.com/oraios/serena)** 与 **[OpenVisio](https://github.com/syntaxPriest/openvisio-oss)** 启发（三级提示词范式、多客户端兼容性对齐，以及早期版本的 PreToolUse 拦截思路〔现已移除〕；目录级聚合、多跳邻域、中心性热点这几类算法思想，实现保留在 core 中、不再作为 MCP 工具暴露）。具体借鉴点见 [NOTICE](../NOTICE)。
 
 本项目是独立的 Rust 实现；与上述项目的性能对比只在 [PERFORMANCE.md](PERFORMANCE.md) 的「历史对照」里保留，并注明口径限制。
 

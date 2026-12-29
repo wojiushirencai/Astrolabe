@@ -6,6 +6,240 @@ npm 已发布为 `@zlnap/astrolabe`；crates.io 尚未发布。tag 与 release �
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-23
+
+### 中文
+
+#### 新增：Google Antigravity（CLI & App）适配与 `setup` 支持（Added）
+- **新增 `antigravity` 客户端适配**（别名：`agy`、`antigravity-cli`、`antigravity-app`、`antigravity-ide`）：`astrolabe setup` 自动探测本机 Antigravity CLI（`agy`）、`~/.gemini/config/mcp_config.json`、`~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 与 macOS `Antigravity.app`（避免仅凭裸 `~/.gemini/` 误判旧版开源 `gemini-cli`）。
+- **全局与项目级配置**：默认合并写入 CLI、App、IDE 共享的 `~/.gemini/config/mcp_config.json`，设置 `timeoutSeconds: 300` 并为 7 个工具开启 `tools.<name>.eager: true`（可通过 `--no-always-load` 关闭），覆盖 Antigravity 默认延迟加载；支持 `--scope=project`（配合 `--project <dir>`）写入 `<project>/.agents/mcp_config.json`（固定 `cwd`）及 `<project>/.agents/rules/astrolabe.md`（`trigger: always_on`，兼容单仓与多子仓工作区）。
+- **迁移与权限引导**：若检测到旧路径 `~/.gemini/antigravity/mcp_config.json` 含 `astrolabe` 条目会给出迁移提示；`setup` 结束后提示 `agy mcp list` 验证命令及 `mcp(astrolabe/*)` 权限放行方式。
+
+#### 修复：多仓模式下 `root` 容错与提示优化（Fixed，#143）
+- **显式 `root` 时剥离多余的 `<sub-repo>/` 前缀**：多仓模式下显式传入的 `root` 解析到某个子仓后，若相对 `path` / `path_filter` 又重复带上 `<sub-repo>/` 前缀，会自动剥离该前缀（先把 `\` 规整为 `/`，并去掉开头的 `./`）；裸 `<sub-repo>` 或 `<sub-repo>/` 归一化为不设路径过滤。前缀按子仓目录名精确匹配大小写。若子仓内确实存在同名目录 `<sub-repo>/<sub-repo>`，优先保留字面路径：字面路径存在时不改写；仅当字面路径不存在、且剥离后的路径存在时才剥离。该处理对所有经 `resolve_route` 路由的工具统一生效。
+- **工作区父目录或 `.` 作为 `root` 时视同未指定**：多仓模式下，`root` 传入 `.`、`./` 或工作区父目录路径（按规范化路径比较，绝对路径还会在 canonicalize 后比较）时，视同未指定 `root`，在 `resolve_route` 以及 `search_code` 判定是否跨子仓搜索之前清除，使路径前缀路由和跨子仓 `search_code` 正常生效。未知子仓名与工作区外路径仍会报错；单仓模式不受影响。
+- **多仓提示与工具 schema 补充简短说明**：多仓 L1 提示（`instructions.rs`）与 Cursor 规则模板（`cursor.js`）补充 "when root is set, omit the <sub-repo>/ prefix in path/path_filter"；多仓模式下 `root` 的 schema 说明标注 "child abs path (never the workspace parent)"，`path` / `path_filter` 的 schema 追加 "When root is set, omit the <sub-repo>/ prefix."。单仓 L1 与 schema 逐字节不变。
+
+#### 安全：升级 `serde_json` 至 `1.0.157`（Security，随 #142 合入）
+- **依赖安全升级**：`Cargo.lock` 中的 `serde_json` 由 `1.0.151` 升级至 `1.0.157`（同时新增依赖 `foldhash 0.2.0`），修复 `RUSTSEC-2026-0649`、`RUSTSEC-2026-0650`、`RUSTSEC-2026-0659`，`cargo-deny` 检查恢复通过。
+
+### English
+
+#### Added: Google Antigravity (CLI & App) support in `astrolabe setup`
+- **New `antigravity` client adapter** (aliases: `agy`, `antigravity-cli`, `antigravity-app`, `antigravity-ide`): detects `agy` on PATH, `~/.gemini/config/mcp_config.json`, `~/.gemini/antigravity-cli/`, `~/.gemini/antigravity/`, and macOS `Antigravity.app` without falsely matching bare `~/.gemini/` from open-source `gemini-cli`.
+- **Global & project scopes**: merges into the shared `~/.gemini/config/mcp_config.json` (Antigravity CLI, App, and IDE) with `timeoutSeconds: 300` and `tools.<name>.eager: true` for all 7 tools (disable with `--no-always-load`); `--scope=project` writes `<project>/.agents/mcp_config.json` (pinned `cwd`) and `<project>/.agents/rules/astrolabe.md` (`trigger: always_on`, single-repo and multi-project aware).
+- **Migration & permission hints**: warns when a legacy `~/.gemini/antigravity/mcp_config.json` entry exists and prints `agy mcp list` and `mcp(astrolabe/*)` permission guidance.
+
+#### Fixed: `root` ergonomics and prompt hints in multi-project mode (#143)
+- **Strip a redundant `<sub-repo>/` prefix when `root` is explicit**: in multi-project mode, when an explicit `root` resolves to a child repo and the relative `path` / `path_filter` repeats the `<sub-repo>/` prefix, the prefix is stripped (after normalizing `\` to `/` and dropping leading `./`). A bare `<sub-repo>` or `<sub-repo>/` becomes no path filter. The prefix must match the child directory name exactly, including case. If the child repo really contains a same-named directory `<sub-repo>/<sub-repo>`, the literal path wins: it is kept when it exists, and the prefix is stripped only when the literal path does not exist and the stripped path does. This applies to every tool routed through `resolve_route`.
+- **Workspace parent or `.` passed as `root` is treated as unspecified**: in multi-project mode, passing `.`, `./`, or the workspace parent path as `root` (compared by normalized path, and additionally after canonicalize for absolute paths) is treated as no `root`. It is cleared before `resolve_route` and before `search_code` decides on a cross-child search, so path-prefix routing and cross-child `search_code` work as intended. Unknown child names and paths outside the workspace still error; single-repo mode is unaffected.
+- **Short hints in multi-project prompts and tool schemas**: the multi-project L1 instructions (`instructions.rs`) and the Cursor rules template (`cursor.js`) add "when root is set, omit the <sub-repo>/ prefix in path/path_filter". In multi-project mode the `root` schema says "child abs path (never the workspace parent)", and the `path` / `path_filter` schemas append "When root is set, omit the <sub-repo>/ prefix.". Single-repo L1 instructions and schemas are byte-for-byte unchanged.
+
+#### Security: upgrade `serde_json` to `1.0.157` (via #142)
+- **Dependency security upgrade**: `serde_json` in `Cargo.lock` is upgraded from `1.0.151` to `1.0.157` (adding the `foldhash 0.2.0` dependency), fixing `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659` so that `cargo-deny` passes again.
+
+## [0.18.1] - 2026-11-30
+
+### 中文
+
+#### 新增与增强：多仓库工作区跨子仓 `search_code` 与工作区感知提示词（Added / Changed）
+- **跨子仓只读 `search_code`**：在多仓库工作区中省略 `root`（且 `path_filter` 不以子仓名开头）或显式传 `root="*"` 时，`search_code` 自动搜索全部直接 `.git` 子仓（优先查干净的驻留内存索引，对其余未驻留/无索引/构建中/脏子仓走有界只读磁盘扫描，绝不触发冷建、watcher、redb 锁或 3 槽 LRU 互踢）。
+- 命中路径统一输出 `<sub-repo>/<rel>`，可直接回传 `find_symbol`、`find_refs`、`goto_def`、`get_diag` 或内置 `Read`；新增公平文件分摊、子仓上限（`ASTROLABE_CROSS_SEARCH_MAX_CHILDREN=20`）、时间预算（`ASTROLABE_CROSS_SEARCH_SECS=15`）与文件上限（`ASTROLABE_CROSS_SEARCH_MAX_FILES=50000`）四道护栏，触发截断时降级为 `confidence: partial` 并显式列出未扫完子仓，绝不误报 `fully listed`。
+- **多仓感知 L1 与动态工具 Schema**：连接时在 L1 指令（含 Claude Code / Cursor 及 `astrolabe setup --scope=project` 生成的 `.cursor/rules/astrolabe.mdc`）中准确声明多仓库工作区与候选子仓名单；仅在多仓模式下通过 `listed_tools()` 为全部 7 个工具动态补充 `root` / `index_root` 路由说明，保持单仓库模式字节级零变化与零分裂护栏。
+- **依赖安全更新**：升级 `rmcp` 至 `3.12.0` 并移除不再维护的 `chrono` 传递依赖（消除 `RUSTSEC-2026-0543`）。
+
+#### 安装与升级
+```bash
+npm i -g @zlnap/astrolabe@0.18.1
+astrolabe setup
+```
+
+### English
+
+#### Added / Changed (Multi-project cross-child `search_code` & workspace-aware prompts)
+- **Cross-child read-only `search_code`**: In multi-project workspaces, omitting `root` (with no child-prefixed `path_filter`) or passing `root="*"` searches across all direct `.git` sub-repos—querying clean resident in-memory indexes first and running bounded, cancellable read-only disk scans on cold/unindexed/building/dirty children without activating sessions, starting watchers, acquiring redb locks, or thrashing the 3-slot LRU cache.
+- Emitted `<sub-repo>/<rel>` paths round-trip directly into `find_symbol`, `find_refs`, `goto_def`, `get_diag`, and built-in `Read`. Added fair-share file quotas and configurable guardrails (`ASTROLABE_CROSS_SEARCH_MAX_CHILDREN=20`, `ASTROLABE_CROSS_SEARCH_SECS=15`, `ASTROLABE_CROSS_SEARCH_MAX_FILES=50000`); incomplete scans report `confidence: partial` with explicit `Truncated`/`Unsearched` lists and never claim `fully listed`.
+- **Workspace-aware L1 & dynamic tool schemas**: Connection L1 instructions (for Claude Code, Cursor, and `astrolabe setup --scope=project` `.cursor/rules/astrolabe.mdc`) now declare multi-project sub-repo candidates and routing rules up front, and `listed_tools()` dynamically annotates `root`/`index_root` and all 7 tool descriptions only in multi-project mode while keeping single-repo schemas byte-for-byte unchanged.
+- **Dependencies**: Upgrade `rmcp` to `3.12.0` and drop unmaintained `chrono` (`RUSTSEC-2026-0543`).
+
+#### Install or upgrade
+```bash
+npm i -g @zlnap/astrolabe@0.18.1
+astrolabe setup
+```
+
+## [0.18.0] - 2026-11-28
+
+### 中文
+
+#### 移除与迁移：防漂移 Hook 机制退役（Removed / Migration）
+- 移除防漂移 `PreToolUse` Hook 拦截机制与 `dsh-plugin`（95 对无 Hook A/B 基准中工具采用率已达 96.8%；移除后消除对原生 `Read`+`Edit` 及并发工具调用批次的阻断）。
+- `astrolabe hooks ...` CLI 子命令保留为静默 `exit 0` 空操作兼容桩，避免旧版客户端配置报错。
+- `astrolabe setup` 在更新 MCP 配置时默认自动剥离 8 类客户端（含 `~/.claude/settings-*.json` 多配置档、带环境变量前缀与 `npx` 历史写法）中遗留的 Astrolabe hooks，同时保留第三方 hooks；新增 `--remove-hooks` 纯清理模式，保留 `--with-hooks` 弃用提示以兼容旧脚本。
+
+#### 变更：按意图路由的提示词与零分裂工具 Schema（Changed）
+- 重写 L1（`connection_instructions` 与 `cursor-l1.md`）、L2 与全部 7 个工具的 L3 描述，改为按意图路由，并明确内置 `Read`/`Edit`/`Grep` 的合理使用边界。
+- 修复 `scan_go_modules` 忽略 `corpus`/`fixtures`/`examples` 目录，以及 `search_shape` 中文件大纲提示矛盾的问题。
+- 将 `regex`、`exclude`、`offset`、`page`、`dry_run_rename`、`kind`、`substring`、`dedup`、`lsp` 9 个高频参数恢复至默认 `tools/list` Schema 公开声明；清除动态返回提示中所有未公开参数引导，并新增 Schema-提示词零分裂单元测试护栏。
+- `shared_index` 跨进程共享索引协议版本升至 `PROTO = 3`。
+
+#### 安装与升级后 setup
+```bash
+npm i -g @zlnap/astrolabe@0.18.0
+astrolabe setup
+```
+只安装二进制不会写入 MCP 配置；从旧版升级后运行 `astrolabe setup`（或 `astrolabe setup --remove-hooks`）可自动清理遗留 Astrolabe hooks 并保留其它第三方 hooks。
+
+### English
+
+#### Removed / Migration (Anti-drift hooks retired)
+- Remove the anti-drift `PreToolUse` hook interception mechanism and `dsh-plugin` (96.8% tool adoption across 95 hookless A/B benchmark pairs; removing hooks eliminates blocks on native `Read`+`Edit` and concurrent tool batches).
+- Keep the `astrolabe hooks ...` CLI subcommands as silent `exit 0` no-op compatibility stubs so existing client configs do not fail.
+- `astrolabe setup` now strips legacy Astrolabe hooks across 8 client families (including `~/.claude/settings-*.json` profiles, env-var prefixed commands, and historical `npx` invocations) by default when updating MCP config while preserving third-party hooks; add `--remove-hooks` for cleanup-only runs and keep `--with-hooks` with a deprecation notice for legacy scripts.
+
+#### Changed (Intent-routed prompts & zero-split tool schemas)
+- Rewrite L1 (`connection_instructions` and `cursor-l1.md`), L2, and all 7 L3 tool descriptions around intent-based routing with explicit boundaries for built-in `Read`/`Edit`/`Grep`.
+- Fix `scan_go_modules` to ignore `corpus`/`fixtures`/`examples` directories and resolve contradictory file-outline hints in `search_shape`.
+- Restore 9 high-frequency parameters (`regex`, `exclude`, `offset`, `page`, `dry_run_rename`, `kind`, `substring`, `dedup`, `lsp`) to the default `tools/list` schema, strip all references to unadvertised parameters from dynamic response hints, and add unit-test gates enforcing schema-prompt zero split.
+- Bump the `shared_index` IPC protocol version to `PROTO = 3`.
+
+#### Setup after installation or upgrade
+```bash
+npm i -g @zlnap/astrolabe@0.18.0
+astrolabe setup
+```
+Installing the binary alone does not write MCP configuration. Re-running `astrolabe setup` (or `astrolabe setup --remove-hooks`) when upgrading cleans up legacy Astrolabe hooks while keeping third-party hooks intact.
+
+## [0.17.12] - 2026-11-28
+
+### 中文
+
+本次版本在已发布的 0.17.11（PR #134）之上，纳入已合并到 main 的 PR #135。既有 Git 标签 `v0.17.11` 仍指向仅包含 #134 的提交 `7255c8b`，本版本不会移动该标签。
+
+#### 2026-11-23 本地正确性修复（#135）
+- 解析缓存按路径/profile 加盐（`EXTRACTOR_VERSION` 8），避免 Razor、shell 方言和 Vue 组件名等路径相关提取结果互相串用。
+- 源文件缓存提供精确时间戳的 get/insert/invalidate，避免同一毫秒、同等长度的改写命中旧缓存。
+- Watcher 增加未应用（unapplied）表；目录或 ignore 规则修复不得被误确认为已应用。
+- Linux 上同名目录重建会正确失效旧索引。
+- 仅有行号的引用默认 `character=0`。
+- 搜索使用共享 `SearchPlan`；`NameTable` 增加 `named_groups`，`WordIndex` 支持 `select_nth`。
+- MCP 布尔参数按严格兼容规则解析。
+- 会话 writer 生命周期/RAII（关闭、休眠、重建、`publish_if_open`）。
+- `recent_symbol` 按 agent、scope 与 root 隔离。
+- Hooks：Claude `.output` 信任路径白名单；审批哈希改为使用当前配置。
+- Setup：`--check-config`、审批哈希、hook matcher，以及不覆盖混有第三方 hook 的目录。
+- 安装与 bench 测试脚手架的退出码修复，以及配套测试与文档。
+
+#### Watcher 不信任条件收窄
+- 读取、元数据以及普通目录事件不再把监视日志标为 distrust，因此不会再掩盖真正的写入。
+- 监视根目录上的事件，只有该根被删除或重命名时才会让日志 distrust，避免刚创建根目录后迟到的 create/metadata 事件误触发降级。
+
+#### Windows 测试修复
+- `stdio_smoke` 改为与 `display_path` 比较，避免 Windows `canonicalize()` 的 `\\?\` 前缀导致误失败。
+- `verify-install` 在 Windows 上跳过 catalog failure 的 `eof` 夹具用例（该环境下活子进程的 stdout end 无法传到父进程）；`exit` 用例仍覆盖失败路径。
+
+#### 安装后必须 setup（含 hooks）
+```bash
+npm i -g @zlnap/astrolabe@0.17.12
+astrolabe setup --with-hooks
+```
+只安装二进制不会配置 MCP 或 hooks；请按客户端要求重新加载已有会话。
+
+### English
+
+This release sits on top of the already-published 0.17.11 (PR #134) and includes PR #135, now merged to main. The existing Git tag `v0.17.11` remains on `7255c8b` (the #134-only commit) and is not moved.
+
+#### 2026-11-23 local correctness fixes (#135)
+- Salt the parse cache by path/profile (`EXTRACTOR_VERSION` 8) so path-dependent extractors (Razor, shell dialects, Vue component names) do not share a content-addressed product.
+- Add precise-timestamp get/insert/invalidate on the source-file cache so a same-millisecond, same-length rewrite cannot hit a stale entry.
+- Track unapplied watcher updates; directory or ignore-rule repairs must not be false-acknowledged as applied.
+- Invalidate the old index when a same-name directory is rebuilt on Linux.
+- Line-only references default to `character=0`.
+- Share `SearchPlan` across searches; add `NameTable::named_groups` and `WordIndex::select_nth`.
+- Parse MCP boolean parameters with strict compatibility rules.
+- Session writer lifecycle/RAII (close, hibernate, rebuild, `publish_if_open`).
+- Isolate `recent_symbol` by agent, scope, and root.
+- Hooks: whitelist Claude `.output` trust paths; hash approvals against the current config.
+- Setup: `--check-config`, approval hashing, hook matchers, and no overwrite of hook directories that already contain third-party hooks.
+- Fix install and bench harness exit codes, plus related tests and docs.
+
+#### Narrower watcher distrust
+- Reads, metadata events, and ordinary directory events no longer mark the watch log as distrusted, so genuine writes are not hidden.
+- An event naming the watch root itself distrusts the log only on remove or rename of that root, so a late create/metadata event after the root is created cannot falsely degrade the first query.
+
+#### Windows test fixes
+- `stdio_smoke` compares against `display_path` rather than a raw `canonicalize()` path, avoiding false failures from the Windows `\\?\` prefix.
+- `verify-install` skips the catalog-failure `eof` fixture on Windows (a live child's `stdout` end never reached the parent there); the `exit` case still covers that failure path.
+
+#### Required setup after installation (including hooks)
+```bash
+npm i -g @zlnap/astrolabe@0.17.12
+astrolabe setup --with-hooks
+```
+Installing the binary alone does not configure MCP or hooks. Reload existing sessions as required by the client.
+
+## [0.17.11] - 2026-11-27
+
+### 中文
+
+#### 根治 Prompt Cache 坍塌（Claude Code `alwaysLoad` + Soft-First Hook + 索引首调缓冲）
+- MCP 服务端 `list_tools` 默认在全部 7 个静态瘦身工具上附加 `_meta["anthropic/alwaysLoad"]: true`（可通过 `ASTROLABE_ALWAYS_LOAD=0` 关闭），从根源消除会话中途 `ToolSearch` 变更 `tools_hash` 导致的全前缀缓存归零；不声明 `tools/list_changed`，并锁定双实例逐字节确定性与纯 Schema 体积门禁。
+- `astrolabe setup` 为 `claude-code` 默认写入 `"alwaysLoad": true`（支持 `--no-always-load`），并补齐 `--with-hooks` 幂等合并 `~/.claude/settings.json`（`SessionStart` / `PreToolUse` / `SessionEnd`）。
+- 新增 `astrolabe hooks session-start` 静态预热子命令与 `ASTROLABE_HOOK_MODE=soft-first`（默认；另支持 `strict` / `advisory`）：冷态第 1 次温和提醒、第 2 次硬拦截并提示一次性加载全部 7 个工具；热态到达阈值先 `allow` + 温和提醒，持续漂移再硬兜底；不误伤非代码文件读取。
+- `go_layout_hint` 增加 200ms 耗时护栏与确定性目录排序，保障 `alwaysLoad` 5 秒初始化窗口；`with_index_barrier` 与休眠唤醒统一使用零 Runtime 标准库 `Condvar`（默认 `ASTROLABE_BUILD_WAIT_MS=2000`，响应 MCP 取消信号），切断首调 `Index is building...` 引发的回退链。
+
+#### Windows 全链路修复与跨进程共享索引
+- 补齐 `astrolabe_core::paths` 路径归一化底座（大小写不敏感 `\\?\UNC\`、尾随斜杠、盘符大写、多字节 UTF-8 安全切片、POSIX `///...` 防误判、`command_cwd`、`lexical_normalize` 与 `canonicalize` 回退）。
+- 修复 RFC 8089 LSP `file://` URI 编码与反解（彻底消除 `file:////%3F/`），剥离 `rootPath`、`current_dir` 与外部工具参数中的 `\\?\`。
+- 新增跨平台 `process::ChildProcessTree`（Win32 Job Object / Unix 进程组）与 `PATHEXT` 命令解析（命中 `tsc.cmd` / `npx.cmd`），修复 `diag_toolchain` 孙进程持管道死锁与诊断路径丢弃；`roots` / `root` / `scan` / `recent_symbol` / `installer` 全量归一化。
+- `hooks` 修复 Windows `save_counter` 唯一临时文件与共享冲突退避重试、`USERPROFILE` 优先、`%TEMP%`/`%TMP%` 豁免与反斜杠穿越封堵；新增 Cursor 跨平台共享文件锁探活与 `CURSOR_CONFIG_DIR` / `CURSOR_HOME` 支持。
+- 新增 Windows `shared_index`（`127.0.0.1:0` Loopback TCP + 私有目录 Endpoint 文件 + `BCryptGenRandom` 256-bit 恒定时间鉴权 Token + 防符号链接/Reparse Point 校验 + 连接数上限），多子 Agent 共享单份索引与 LSP。
+
+#### 全 Harness Setup 对齐与非默认目录/配置文件支持
+- `codebuddy` / `grok` / `kimicode` / `zcode` / `opencode` / `cursor` / `claude-code` 统一对齐绝对二进制路径、跨平台引号转义（含 POSIX 单引号与 Windows `cmd.exe` 元字符）及稳健去重迁移。
+- 全客户端自动尊重标准环境变量（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`CURSOR_CONFIG_DIR`、`OPENCODE_CONFIG`/`OPENCODE_CONFIG_DIR`/`XDG_CONFIG_HOME`、`VSCODE_USER_DATA_DIR`、`CONTINUE_GLOBAL_DIR` 等），并新增显式 CLI 参数 `--config-dir`、`--mcp-config`、可重复 `--hooks-config` / `--settings` 与防误写/同路径碰撞护栏。
+
+#### 只索引 git 仓库和 `.astrolabe/project.yml` 项目 + `search_code` `include` glob
+- 新增 `.astrolabe/project.yml`（兼容 `.serena/project.yml`）项目标记与统一可索引判定（拒绝索引无标记非 git 目录，多项目父目录永不误索引/误唤醒，支持 `ASTROLABE_ALLOW_NON_GIT_ROOT=1` 逃生开关）。
+- `search_code` 支持 `include` glob 过滤（#132）。
+
+#### 安装后必须 setup（含 hooks）
+```bash
+npm i -g @zlnap/astrolabe@0.17.11
+astrolabe setup --with-hooks
+```
+只安装二进制不会配置 MCP 或 hooks；请按客户端要求重新加载已有会话。
+
+### English
+
+#### Fix Prompt Cache collapse (Claude Code `alwaysLoad` + Soft-First Hook + bounded index wait)
+- Emit `_meta["anthropic/alwaysLoad"]: true` on all 7 static slimmed tools in `list_tools` (opt-out via `ASTROLABE_ALWAYS_LOAD=0`) so Claude Code loads them upfront without mid-session `ToolSearch` mutating `tools_hash`; never advertise `tools/list_changed`, with byte-level determinism and pure-schema size gates.
+- `astrolabe setup` now defaults to `"alwaysLoad": true` for Claude Code (`--no-always-load` to omit) and implements idempotent `--with-hooks` merging for `~/.claude/settings.json` (`SessionStart` / `PreToolUse` / `SessionEnd`).
+- Add static `astrolabe hooks session-start` and default `ASTROLABE_HOOK_MODE=soft-first` (`strict` / `advisory` also supported): soft reminder before hard deny in both cold and warm states, atomic 7-tool batch `ToolSearch` hint for deferred environments, and no false positives on non-code reads.
+- Cap `go_layout_hint` directory scanning at 200ms with deterministic sorting; unify `with_index_barrier` and hibernation wake on a zero-runtime `Condvar` (`ASTROLABE_BUILD_WAIT_MS=2000`, cancellation-aware) to eliminate spurious `Index is building...` fallbacks.
+
+#### Windows full-stack fixes and shared index
+- Harden `astrolabe_core::paths` (case-insensitive `\\?\UNC\`, trailing slashes, uppercase drive letters, multibyte UTF-8 safety, POSIX `///...` handling, `command_cwd`, `lexical_normalize`, and canonical fallback).
+- Fix RFC 8089 LSP `file://` URI encoding/decoding (no more `file:////%3F/`), strip `\\?\` from `rootPath`, `current_dir`, and external tool arguments.
+- Extract cross-platform `process::ChildProcessTree` (Win32 Job Object / Unix process group) and `PATHEXT` resolution (`tsc.cmd` / `npx.cmd`), fix grandchild pipe-hold deadlocks in `diag_toolchain`, and normalize `roots` / `root` / `scan` / `recent_symbol` / `installer`.
+- Harden Windows `hooks` (`save_counter` unique temp file + sharing-violation retry, `USERPROFILE` precedence, `%TEMP%`/`%TMP%` exemption with backslash traversal rejection, cross-platform Cursor shared-lock liveness probe, and `CURSOR_CONFIG_DIR` / `CURSOR_HOME`).
+- Enable Windows `shared_index` over `127.0.0.1:0` loopback TCP with private endpoint files, 256-bit `BCryptGenRandom` constant-time auth tokens, symlink/reparse-point rejection, and connection caps.
+
+#### Harness setup alignment & custom config directories/files
+- Align `codebuddy`, `grok`, `kimicode`, `zcode`, `opencode`, `cursor`, and `claude-code` to resolved absolute binary paths, cross-platform quoting, and idempotent deduplication.
+- Respect standard harness env vars (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_CONFIG_DIR`, `OPENCODE_CONFIG`/`OPENCODE_CONFIG_DIR`/`XDG_CONFIG_HOME`, `VSCODE_USER_DATA_DIR`, `CONTINUE_GLOBAL_DIR`, etc.) and add explicit `--config-dir`, `--mcp-config`, repeatable `--hooks-config` / `--settings` flags with single-client and same-path collision guards.
+
+#### Git-only / `.astrolabe/project.yml` index roots & `search_code` `include` glob
+- Refuse non-indexable directories unless marked by `.git` or `.astrolabe/project.yml` (`.serena/project.yml` compatible), keep multi-project parents dormant, and provide `ASTROLABE_ALLOW_NON_GIT_ROOT=1` escape hatch.
+- Support `include` glob filtering in `search_code` (#132).
+
+#### Required setup after installation (including hooks)
+```bash
+npm i -g @zlnap/astrolabe@0.17.11
+astrolabe setup --with-hooks
+```
+Installing the binary alone does not configure MCP or hooks. Reload existing sessions as required by the client.
+
 ## [0.17.10] - 2026-11-16
 
 ### 中文
@@ -41,7 +275,6 @@ npm i -g @zlnap/astrolabe@0.17.10
 astrolabe setup --with-hooks
 ```
 Installing the binary alone does not configure MCP or hooks. Reload existing sessions as required by the client.
-
 
 ## [0.17.9] - 2026-11-10
 

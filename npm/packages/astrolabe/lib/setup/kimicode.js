@@ -2,93 +2,92 @@
 
 const fs = require('fs');
 const path = require('path');
+const { expandHome, readEnvDir } = require('./cursor');
 
 const MANAGED_BEGIN = '# >>> astrolabe-managed-kimi-hooks >>>';
 const MANAGED_END = '# <<< astrolabe-managed-kimi-hooks <<<';
 
-const MANAGED_BLOCK = `${MANAGED_BEGIN}
-[[hooks]]
-event = "PreToolUse"
-matcher = "Read|Grep|Bash|mcp__astrolabe__.*"
-command = "astrolabe hooks remind --client=kimicode"
-
-[[hooks]]
-event = "SessionEnd"
-command = "astrolabe hooks cleanup"
-${MANAGED_END}
-`;
+function resolveKimiConfigDir(home, env = process.env, configDir = null) {
+  const explicit = expandHome(configDir, home);
+  if (explicit) return explicit;
+  return (
+    readEnvDir(env, ['KIMI_CONFIG_DIR', 'KIMI_HOME'], home) || path.join(home, '.kimi-code')
+  );
+}
 
 function detectKimiCode(home, env, { whichFn, existsFn }) {
   const evidence = [];
+  const dir = resolveKimiConfigDir(home, env);
+  const hasCustom = Boolean(readEnvDir(env, ['KIMI_CONFIG_DIR', 'KIMI_HOME'], home));
   if (whichFn('kimi', env)) evidence.push('kimi on PATH');
-  if (existsFn(path.join(home, '.kimi-code'))) evidence.push('~/.kimi-code/');
-  if (existsFn(path.join(home, '.kimi-code', 'config.toml'))) {
-    evidence.push('~/.kimi-code/config.toml');
+  if (existsFn(dir)) evidence.push(hasCustom ? dir : '~/.kimi-code/');
+  if (existsFn(path.join(dir, 'config.toml'))) {
+    evidence.push(hasCustom ? path.join(dir, 'config.toml') : '~/.kimi-code/config.toml');
   }
-  if (existsFn(path.join(home, '.kimi-code', 'mcp.json'))) {
-    evidence.push('~/.kimi-code/mcp.json');
+  if (existsFn(path.join(dir, 'mcp.json'))) {
+    evidence.push(hasCustom ? path.join(dir, 'mcp.json') : '~/.kimi-code/mcp.json');
   }
   return { detected: evidence.length > 0, evidence };
 }
 
-function resolveKimiMcpPath(home) {
-  return path.join(home, '.kimi-code', 'mcp.json');
+function resolveKimiMcpPath(home, env = process.env, configDir = null) {
+  return path.join(resolveKimiConfigDir(home, env, configDir), 'mcp.json');
 }
 
-function resolveKimiConfigToml(home) {
-  return path.join(home, '.kimi-code', 'config.toml');
+function resolveKimiConfigToml(home, env = process.env, configDir = null) {
+  return path.join(resolveKimiConfigDir(home, env, configDir), 'config.toml');
 }
 
 /**
- * Merge managed [[hooks]] into ~/.kimi-code/config.toml without touching other
- * tables or user hook blocks (same marker strategy as DSH cordis patch).
+ * Strip the astrolabe-managed-kimi-hooks block from ~/.kimi-code/config.toml
+ * while preserving all other TOML tables and user [[hooks]] blocks.
  */
-function mergeKimiHooksToml(filePath, { create = true, existsFn = fs.existsSync } = {}) {
-  let created = false;
-  let text = '';
-  if (existsFn(filePath)) {
-    text = fs.readFileSync(filePath, 'utf8');
-  } else if (!create) {
-    return { skipped: true, reason: `missing ${filePath} (will not create)` };
-  } else {
-    created = true;
-    text = '';
+function stripKimiHooksToml(filePath, { existsFn = fs.existsSync } = {}) {
+  if (!existsFn(filePath)) {
+    return { skipped: true, reason: `missing ${filePath}` };
   }
-
+  const text = fs.readFileSync(filePath, 'utf8');
   const begin = text.indexOf(MANAGED_BEGIN);
   const end = text.indexOf(MANAGED_END);
-  let next;
-  let replaced = false;
-  if (begin >= 0 && end > begin) {
-    replaced = true;
-    const afterEnd = end + MANAGED_END.length;
-    let tail = text.slice(afterEnd);
-    if (tail.startsWith('\n')) tail = tail.slice(1);
-    next = `${text.slice(0, begin)}${MANAGED_BLOCK}${tail}`;
-  } else if (begin >= 0 || end >= 0) {
+  if (begin < 0 && end < 0) {
+    return { skipped: true, reason: `no astrolabe-managed-kimi-hooks block in ${filePath}` };
+  }
+  if (begin < 0 || end < 0 || end < begin) {
     throw new Error(
       `${filePath} has a broken astrolabe-managed-kimi-hooks marker; fix or remove it, then re-run setup`,
     );
-  } else {
-    const trimmed = text.replace(/\s*$/, '');
-    next = trimmed ? `${trimmed}\n\n${MANAGED_BLOCK}` : `${MANAGED_BLOCK}`;
   }
-  if (!next.endsWith('\n')) next += '\n';
+
+  const before = text.slice(0, begin).replace(/\s+$/, '');
+  let after = text.slice(end + MANAGED_END.length).replace(/^(?:[ \t]*\r?\n)+/, '');
+  if (after.trim() === '') after = '';
+  let next;
+  if (before && after) {
+    next = `${before}\n\n${after}`;
+    if (!next.endsWith('\n')) next += '\n';
+  } else if (before) {
+    next = `${before}\n`;
+  } else if (after) {
+    next = after.endsWith('\n') ? after : `${after}\n`;
+  } else {
+    next = '';
+  }
+
   return {
     filePath,
     text: next,
-    created,
-    replaced,
-    entryPreview: MANAGED_BLOCK.trim(),
+    created: false,
+    replaced: true,
+    removed: true,
   };
 }
 
 module.exports = {
   MANAGED_BEGIN,
   MANAGED_END,
-  MANAGED_BLOCK,
+  resolveKimiConfigDir,
   detectKimiCode,
   resolveKimiMcpPath,
   resolveKimiConfigToml,
-  mergeKimiHooksToml,
+  stripKimiHooksToml,
 };

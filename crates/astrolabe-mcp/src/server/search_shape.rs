@@ -94,20 +94,31 @@ pub(super) fn symbol_hits_outside_filter(
 ) -> String {
     let symbols = &index.graph().symbols;
     let mut outside: Vec<(u8, String, String)> = Vec::new();
-    for (idx, lower) in index.names().lower().iter().enumerate() {
+    for (lower, group) in index
+        .names()
+        .name_path
+        .names()
+        .expect("name table")
+        .named_groups()
+    {
         let Some(tier) = name_match_tier(lower, needle) else {
             continue;
         };
-        let s = &symbols[idx];
-        if kind.is_some_and(|k| s.kind != k) {
-            continue;
-        }
-        if let Some(file) = index.file(s.file) {
-            outside.push((
-                tier,
-                format!("{}:{}", file.path.as_str(), s.start_line),
-                file.path.as_str().to_string(),
-            ));
+        for &idx in group {
+            let s = &symbols[idx as usize];
+            if kind.is_some_and(|k| s.kind != k) {
+                continue;
+            }
+            if let Some(file) = index.file(s.file) {
+                if !super::query_scope::allows(file.path.as_str()) {
+                    continue;
+                }
+                outside.push((
+                    tier,
+                    format!("{}:{}", file.path.as_str(), s.start_line),
+                    file.path.as_str().to_string(),
+                ));
+            }
         }
     }
     let mut note = if outside.is_empty() {
@@ -129,7 +140,7 @@ pub(super) fn symbol_hits_outside_filter(
     };
     if index.file_id(filter).is_some() {
         note.push_str(&format!(
-            "For this file's outline: query=\"{filter}\" (file path as query).\n"
+            "For this file's outline: find_symbol(query=\"*\", path_filter=\"{filter}\").\n"
         ));
     }
     note
@@ -220,8 +231,7 @@ pub(super) fn case_variant_note(variants: &[SearchHit]) -> String {
     };
     format!(
         "{n} more {noun} {verb} only by case (e.g. {}:{} {text}); literals with uppercase are case-sensitive by default — pass case_sensitive=false to include them.\n",
-        sample.path,
-        sample.line
+        sample.path, sample.line
     )
 }
 
@@ -354,7 +364,7 @@ mod behaviour {
         let mut server = AstrolabeServer::new_with_cache_budget(dir.clone(), 8 * 1024 * 1024);
         let index = crate::index::build(&dir).expect("index");
         *server.primary.state.write().unwrap() = IndexState::Ready(Arc::new(index));
-        server.structured_output = false;
+        server.set_structured_output(false);
         (server, dir)
     }
 
@@ -558,7 +568,10 @@ mod behaviour {
             "{out}"
         );
         assert!(out.contains("still nothing without path_filter"), "{out}");
-        assert!(out.contains("query=\"oauth/github.go\""), "{out}");
+        assert!(
+            out.contains("find_symbol(query=\"*\", path_filter=\"oauth/github.go\")"),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

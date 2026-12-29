@@ -2,80 +2,114 @@
 
 const fs = require('fs');
 const path = require('path');
+const { expandHome, readEnvDir, isAstrolabeHookCommand } = require('./cursor');
 
-const GROK_HOOKS_DOC = {
-  hooks: {
-    PreToolUse: [
-      {
-        matcher: 'Bash|Read|Grep|run_terminal_command|read_file|grep|mcp__astrolabe__.*',
-        hooks: [
-          {
-            type: 'command',
-            command: 'astrolabe hooks remind --client=grok',
-            timeout: 10,
-          },
-        ],
-      },
-    ],
-    SessionEnd: [
-      {
-        matcher: '',
-        hooks: [
-          {
-            type: 'command',
-            command: 'astrolabe hooks cleanup',
-            timeout: 10,
-          },
-        ],
-      },
-    ],
-  },
-};
+function resolveGrokConfigDir(home, env = process.env, configDir = null) {
+  const explicit = expandHome(configDir, home);
+  if (explicit) return explicit;
+  return readEnvDir(env, ['GROK_CONFIG_DIR', 'GROK_HOME'], home) || path.join(home, '.grok');
+}
 
 function detectGrok(home, env, { whichFn, existsFn }) {
   const evidence = [];
+  const dir = resolveGrokConfigDir(home, env);
+  const hasCustom = Boolean(readEnvDir(env, ['GROK_CONFIG_DIR', 'GROK_HOME'], home));
   if (whichFn('grok', env)) evidence.push('grok on PATH');
-  if (existsFn(path.join(home, '.grok'))) evidence.push('~/.grok/');
-  if (existsFn(path.join(home, '.grok', 'config.toml'))) evidence.push('~/.grok/config.toml');
+  if (existsFn(dir)) evidence.push(hasCustom ? dir : '~/.grok/');
+  if (existsFn(path.join(dir, 'config.toml'))) {
+    evidence.push(hasCustom ? path.join(dir, 'config.toml') : '~/.grok/config.toml');
+  }
   return { detected: evidence.length > 0, evidence };
 }
 
-function resolveGrokConfigToml(home) {
-  return path.join(home, '.grok', 'config.toml');
+function resolveGrokConfigToml(home, env = process.env, configDir = null) {
+  return path.join(resolveGrokConfigDir(home, env, configDir), 'config.toml');
 }
 
-function resolveGrokHooksPath(home) {
-  return path.join(home, '.grok', 'hooks', 'astrolabe.json');
+function resolveGrokHooksPath(home, env = process.env, configDir = null) {
+  return path.join(resolveGrokConfigDir(home, env, configDir), 'hooks', 'astrolabe.json');
 }
 
 /**
- * Write/replace the dedicated Astrolabe hooks file (merge root.hooks keys only
- * when an existing file already has unrelated top-level fields).
+ * Strip legacy Astrolabe hook commands from a Grok hooks JSON file while
+ * preserving unrelated third-party hooks and top-level fields.
  */
-function mergeGrokHooksFile(filePath, { create = true, existsFn = fs.existsSync } = {}) {
-  let created = false;
-  let doc = {};
-  if (existsFn(filePath)) {
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    doc = JSON.parse(raw);
-    if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
-      throw new Error(`${filePath} root must be a JSON object`);
-    }
-  } else if (!create) {
-    return { skipped: true, reason: `missing ${filePath} (will not create)` };
-  } else {
-    created = true;
+function stripGrokHooksFile(
+  filePath,
+  { existsFn = fs.existsSync, binPath = null, platform = process.platform } = {},
+) {
+  if (!existsFn(filePath)) {
+    return { skipped: true, reason: `missing ${filePath}` };
+  }
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  const doc = raw.trim() === '' ? {} : JSON.parse(raw);
+  if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
+    throw new Error(`${filePath} root must be a JSON object`);
+  }
+  if (!doc.hooks || typeof doc.hooks !== 'object' || Array.isArray(doc.hooks)) {
+    return { skipped: true, reason: `no legacy Astrolabe hooks in ${filePath}` };
   }
 
-  const replaced = Boolean(doc.hooks);
-  doc.hooks = GROK_HOOKS_DOC.hooks;
-  return { filePath, doc, created, replaced, entryPreview: JSON.stringify(GROK_HOOKS_DOC, null, 2) };
+  let changed = false;
+  for (const [eventName, entries] of Object.entries(doc.hooks)) {
+    if (!Array.isArray(entries)) continue;
+    const nextEntries = [];
+    let eventChanged = false;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') {
+        nextEntries.push(entry);
+        continue;
+      }
+      if (Array.isArray(entry.hooks)) {
+        const remaining = entry.hooks.filter(
+          (h) => !(h && typeof h === 'object' && isAstrolabeHookCommand(h.command, { binPath, platform })),
+        );
+        if (remaining.length !== entry.hooks.length) {
+          eventChanged = true;
+          changed = true;
+          if (remaining.length > 0) {
+            nextEntries.push({ ...entry, hooks: remaining });
+          }
+          continue;
+        }
+      } else if (
+        typeof entry.command === 'string' &&
+        isAstrolabeHookCommand(entry.command, { binPath, platform })
+      ) {
+        eventChanged = true;
+        changed = true;
+        continue;
+      }
+      nextEntries.push(entry);
+    }
+    if (eventChanged) {
+      if (nextEntries.length > 0) {
+        doc.hooks[eventName] = nextEntries;
+      } else {
+        delete doc.hooks[eventName];
+      }
+    }
+  }
+
+  if (changed && Object.keys(doc.hooks).length === 0) {
+    delete doc.hooks;
+  }
+
+  if (!changed) {
+    return { skipped: true, reason: `no legacy Astrolabe hooks in ${filePath}` };
+  }
+
+  if (Object.keys(doc).length === 0) {
+    return { filePath, deleted: true, created: false, replaced: true, doc: null };
+  }
+
+  return { filePath, doc, deleted: false, created: false, replaced: true };
 }
 
 module.exports = {
-  GROK_HOOKS_DOC,
+  resolveGrokConfigDir,
   detectGrok,
   resolveGrokConfigToml,
   resolveGrokHooksPath,
-  mergeGrokHooksFile,
+  stripGrokHooksFile,
 };

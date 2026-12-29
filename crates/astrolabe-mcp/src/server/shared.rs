@@ -38,7 +38,11 @@ impl AstrolabeServer {
     /// dedup tables, page generations, resources) and its own context.
     pub(crate) fn session_view(&self, context: ClientContext) -> Self {
         let mut view = self.clone();
-        view.structured_output = super::structured_output_for(&context);
+        view.structured_output_override = super::structured_output_override();
+        // Follower views start from Hello's context and may receive `SetContext`
+        // after the follower's MCP `initialize` handshake.
+        view.explicit_context = false;
+        view.detected_context = Arc::new(Mutex::new(None));
         view.context = context;
         view.loop_guard = Arc::new(Mutex::new(LoopGuard::new(self.primary.knobs.loop_guard)));
         view.resources = Arc::new(Mutex::new(ResourceStore::new()));
@@ -110,7 +114,7 @@ impl AstrolabeServer {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     /// Hash of the full (context-independent) tool catalog.
     fn tools_hash(&self) -> String {
         let tools = self.tool_router.list_all();
@@ -122,8 +126,8 @@ impl AstrolabeServer {
     /// index), become the leader, or index independently. Replaces
     /// [`Self::start_indexing`] for the stdio server.
     pub fn start_indexing_shared(&mut self) {
-        #[cfg(unix)]
-        if shared_index::enabled() && self.dispatch.is_none() {
+        #[cfg(any(unix, windows))]
+        if shared_index::enabled() && self.dispatch.is_none() && self.unattached_reason.is_none() {
             if let Some(sock) = shared_index::private_socket_path(&self.root) {
                 let hello = shared_index::Hello::new(&self.root, self.tools_hash(), &self.context);
                 let shared = shared_index::Shared::new(self.root.clone(), sock, hello);
@@ -140,11 +144,12 @@ impl AstrolabeServer {
 
     /// "indexing repository", except for a follower (it indexes nothing).
     fn log_indexing(&self) {
-        if self.dispatch.is_none() && !self.is_shared_follower() {
+        if self.dispatch.is_none() && self.unattached_reason.is_none() && !self.is_shared_follower()
+        {
             tracing::info!(
                 root = %self.root.display(),
                 context = %self.context.name,
-                structured = self.context.structured_or_auto_off(),
+                structured = self.effective_structured_output(),
                 "indexing repository"
             );
         }
@@ -350,7 +355,7 @@ impl SessionView for View {
                 flag.store(true, Ordering::Relaxed);
                 let secs = limit.map(|d| d.as_secs()).unwrap_or_default();
                 to_json(Ok(self.0.finish(text_error(format!(
-                    "{name} did not finish within {secs}s; gave up waiting. Narrow the scope (path_filter / aggregate / count_only) and retry;\
+                    "{name} did not finish within {secs}s; gave up waiting. Narrow the scope (path_filter / aggregate) and retry;\
                      tune via ASTROLABE_TOOL_TIMEOUT_SECS. confidence: unknown"
                 )))))
             }
@@ -362,6 +367,10 @@ impl SessionView for View {
             Ok(result) => serde_json::to_value(result).map_err(|_| Value::Null),
             Err(error) => Err(serde_json::to_value(error).unwrap_or(Value::Null)),
         }
+    }
+
+    fn set_context(&self, context: ClientContext) {
+        self.0.update_detected_context(context);
     }
 }
 
@@ -385,7 +394,10 @@ mod tests {
         );
         assert!(view.once("legend"), "once-only state is per session");
         assert!(!view.once("legend"));
-        assert!(view.structured_output, "the view uses its own context");
+        assert!(
+            view.effective_structured_output(),
+            "the view uses its own context"
+        );
         assert!(view.shared.is_none(), "a view never forwards");
         let args = serde_json::json!({"query": "greet"});
         let out = view
@@ -401,6 +413,60 @@ mod tests {
             )
             .is_err());
         base.stop_watching();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_view_isolates_leader_detected_context_and_supports_set_context() {
+        let dir = std::env::temp_dir().join(format!("as-view-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.py"), "def greet():\n    return 1\n").unwrap();
+
+        let mut leader = AstrolabeServer::new(dir.clone());
+        leader.structured_output_override = None;
+        *leader.primary.state.write().unwrap() = crate::session::build_index(&dir, false, 0);
+        leader.update_detected_context(ClientContext::builtin("claude-code").unwrap());
+        assert_eq!(leader.effective_context().name, "claude-code");
+        assert!(!leader.effective_structured_output());
+
+        let mut follower_server = leader.session_view(ClientContext::default_builtin());
+        follower_server.structured_output_override = None;
+        assert_eq!(
+            follower_server.effective_context().name,
+            "default",
+            "follower view must not inherit leader's detected_context"
+        );
+        assert!(!follower_server.effective_structured_output());
+
+        let follower_view = View(follower_server.clone());
+        follower_view.set_context(ClientContext::builtin("cursor").unwrap());
+        assert_eq!(follower_server.effective_context().name, "cursor");
+        assert!(follower_server.effective_structured_output());
+        assert_eq!(
+            leader.effective_context().name,
+            "claude-code",
+            "updating follower view must not mutate leader's detected_context"
+        );
+        assert!(!leader.effective_structured_output());
+
+        let args = serde_json::json!({"query": "greet"});
+        let follower_out = follower_server
+            .dispatch_tool("find_symbol", args.as_object().cloned())
+            .unwrap();
+        assert!(
+            follower_out.structured_content.is_some(),
+            "cursor follower view must emit structuredContent after set_context"
+        );
+        let leader_out = leader
+            .dispatch_tool("find_symbol", args.as_object().cloned())
+            .unwrap();
+        assert!(
+            leader_out.structured_content.is_none(),
+            "claude-code leader must stay text-only"
+        );
+
+        leader.stop_watching();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

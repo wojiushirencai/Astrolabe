@@ -79,6 +79,7 @@ impl Session {
             .env_remove("ASTROLABE_STRUCTURED")
             .env_remove("ASTROLABE_ROOT")
             .env_remove("ASTROLABE_CONTEXT")
+            .env_remove("ASTROLABE_ALWAYS_LOAD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr));
@@ -413,4 +414,134 @@ fn socket_is_private() {
         !Path::new(&socks[0]).exists(),
         "graceful exit unlinks the socket"
     );
+}
+
+#[test]
+fn follower_initialize_propagates_detected_context_to_leader() {
+    let fx = Fixture::new();
+    let mut leader = Session::spawn(&fx, "l", &[]);
+    let leader_init = leader.rpc(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "claude-code", "version": "1.0.0"}
+        }),
+    );
+    assert_eq!(leader_init.get("error"), None, "{leader_init}");
+    assert!(greet_symbol(&mut leader).contains("hello.py"));
+    assert!(
+        leader.wait_log(LEADER, Duration::from_secs(5)),
+        "{}",
+        leader.log()
+    );
+
+    // Follower boots without --context (Hello carries `default`), attaches to
+    // the leader, and then identifies itself as `cursor-vscode` in initialize.
+    let mut follower = Session::spawn(&fx, "f_cursor", &[]);
+    assert!(
+        follower.wait_log(FOLLOWER, Duration::from_secs(5)),
+        "{}",
+        follower.log()
+    );
+    let follower_init = follower.rpc(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "cursor-vscode", "version": "1.0.0"}
+        }),
+    );
+    assert_eq!(follower_init.get("error"), None, "{follower_init}");
+    let follower_l1 = follower_init["result"]["instructions"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        follower_l1.contains("astrolabe-find_symbol"),
+        "{follower_l1}"
+    );
+
+    // Forwarded call on the follower must return structuredContent (cursor),
+    // while the claude-code leader stays text-only.
+    let follower_resp = follower.rpc(
+        "tools/call",
+        json!({"name": "find_symbol", "arguments": {"query": "greet"}}),
+    );
+    assert_eq!(follower_resp.get("error"), None, "{follower_resp}");
+    let sc = follower_resp["result"]
+        .get("structuredContent")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| {
+            panic!("cursor follower must receive structuredContent from leader: {follower_resp}")
+        });
+    assert!(sc.get("root").is_some(), "{follower_resp}");
+    assert!(
+        sc.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("hello.py")),
+        "{follower_resp}"
+    );
+
+    let leader_resp = leader.rpc(
+        "tools/call",
+        json!({"name": "find_symbol", "arguments": {"query": "greet"}}),
+    );
+    assert_eq!(leader_resp.get("error"), None, "{leader_resp}");
+    let leader_sc = leader_resp["result"].get("structuredContent");
+    assert!(
+        leader_sc.is_none() || leader_sc == Some(&Value::Null),
+        "claude-code leader must remain text-only: {leader_resp}"
+    );
+    assert!(
+        leader
+            .log()
+            .contains("shared index: follower updated context"),
+        "{}",
+        leader.log()
+    );
+
+    // Handover: when leader exits and another follower reconnects or this
+    // follower promotes, the updated context is preserved across handover.
+    let mut f2 = Session::spawn(&fx, "f_codex", &[]);
+    assert!(
+        f2.wait_log(FOLLOWER, Duration::from_secs(5)),
+        "{}",
+        f2.log()
+    );
+    let f2_init = f2.rpc(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "codex-mcp-client", "version": "1.0.0"}
+        }),
+    );
+    assert_eq!(f2_init.get("error"), None, "{f2_init}");
+    leader.close();
+
+    // After handover, both survivors still get structuredContent (one locally
+    // as the new leader, the other over reconnect with updated Hello.context).
+    for (label, sess) in [("cursor", &mut follower), ("codex", &mut f2)] {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let resp = loop {
+            let r = sess.rpc(
+                "tools/call",
+                json!({"name": "find_symbol", "arguments": {"query": "greet"}}),
+            );
+            let txt = r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            if !txt.contains("Index is building in the background") || Instant::now() > deadline {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            resp["result"]
+                .get("structuredContent")
+                .and_then(Value::as_object)
+                .is_some(),
+            "{label} must preserve structuredContent after leader handover: {resp}"
+        );
+    }
 }

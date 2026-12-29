@@ -3,49 +3,76 @@
 const fs = require('fs');
 const path = require('path');
 const { parseJsonc, upsertJsoncProperty } = require('./jsonc');
+const { expandHome, readEnvDir } = require('./cursor');
+const { mergeServerEntry } = require('./merge-entry');
 
-const OPENCODE_GUARD_TS = `import type { Plugin } from "@opencode-ai/plugin";
+function resolveOpenCodeConfigDir(home, env = process.env, configDir = null) {
+  const explicit = expandHome(configDir, home);
+  if (explicit) return explicit;
+  const envDir = readEnvDir(env, ['OPENCODE_CONFIG_DIR'], home);
+  if (envDir) return envDir;
+  const xdgConfig = readEnvDir(env, ['XDG_CONFIG_HOME'], home);
+  if (xdgConfig) return path.join(xdgConfig, 'opencode');
+  return path.join(home, '.config', 'opencode');
+}
 
-export const AstrolabeGuard: Plugin = async () => {
-  return {
-    "tool.execute.before": async (input, output) => {
-      const payload = JSON.stringify({
-        session_id: input.sessionID,
-        tool_name: input.tool,
-        tool_input: output.args ?? {},
-      });
-      const proc = Bun.spawnSync(["astrolabe", "hooks", "remind", "--client=opencode"], {
-        stdin: payload,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const stdout = new TextDecoder().decode(proc.stdout).trim();
-      if (stdout) {
-        const decision = JSON.parse(stdout);
-        if (decision.decision === "deny") {
-          throw new Error(decision.reason);
-        }
-      }
-    },
-  };
-};
-export default AstrolabeGuard;
-`;
+function resolveOpenCodePluginPath(home, env = process.env, configDir = null) {
+  return path.join(resolveOpenCodeConfigDir(home, env, configDir), 'plugins', 'astrolabe-guard.ts');
+}
 
-function resolveOpenCodeConfigPath(home, existsFn) {
+function resolveOpenCodeConfigPath(home, existsFn, env = process.env, configDir = null) {
+  const explicit = expandHome(configDir, home);
+  if (explicit) {
+    const candidates = [
+      path.join(explicit, 'opencode.jsonc'),
+      path.join(explicit, 'opencode.json'),
+      path.join(explicit, 'config.json'),
+    ];
+    for (const cand of candidates) {
+      if (existsFn(cand)) return cand;
+    }
+    return candidates[0];
+  }
+  const envConfig = readEnvDir(env, ['OPENCODE_CONFIG'], home);
+  if (envConfig) return envConfig;
+
+  const envDir = readEnvDir(env, ['OPENCODE_CONFIG_DIR'], home);
+  if (envDir) {
+    const candidates = [
+      path.join(envDir, 'opencode.jsonc'),
+      path.join(envDir, 'opencode.json'),
+      path.join(envDir, 'config.json'),
+    ];
+    for (const cand of candidates) {
+      if (existsFn(cand)) return cand;
+    }
+    return candidates[0];
+  }
+
+  const xdgConfig = readEnvDir(env, ['XDG_CONFIG_HOME'], home);
+  const primaryDir = xdgConfig ? path.join(xdgConfig, 'opencode') : path.join(home, '.config', 'opencode');
   const candidates = [
-    path.join(home, '.config', 'opencode', 'opencode.jsonc'),
-    path.join(home, '.config', 'opencode', 'opencode.json'),
-    path.join(home, '.config', 'opencode', 'config.json'),
+    path.join(primaryDir, 'opencode.jsonc'),
+    path.join(primaryDir, 'opencode.json'),
+    path.join(primaryDir, 'config.json'),
+  ];
+  if (xdgConfig) {
+    candidates.push(
+      path.join(home, '.config', 'opencode', 'opencode.jsonc'),
+      path.join(home, '.config', 'opencode', 'opencode.json'),
+      path.join(home, '.config', 'opencode', 'config.json'),
+    );
+  }
+  candidates.push(
     path.join(home, '.opencode', 'opencode.jsonc'),
     path.join(home, '.opencode', 'opencode.json'),
     path.join(home, '.opencode', 'config.json'),
-  ];
+  );
   for (const cand of candidates) {
     if (existsFn(cand)) return cand;
   }
   // Default: new-style user config (JSONC).
-  return path.join(home, '.config', 'opencode', 'opencode.jsonc');
+  return path.join(primaryDir, 'opencode.jsonc');
 }
 
 /**
@@ -86,12 +113,20 @@ function mergeOpenCodeMcpFile(filePath, launch, { create = true, existsFn = fs.e
   let created = false;
   let raw = '';
   let format = 'v1';
+  let parsedDoc = null;
   if (existsFn(filePath)) {
     raw = fs.readFileSync(filePath, 'utf8');
-    try {
-      format = detectOpenCodeMcpFormat(parseJsonc(raw));
-    } catch (err) {
-      throw new Error(`${filePath} is not valid JSON/JSONC: ${err.message}`);
+    if (raw.replace(/^\uFEFF/, '').trim() === '') {
+      parsedDoc = {};
+      format = 'v1';
+      raw = '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
+    } else {
+      try {
+        parsedDoc = parseJsonc(raw);
+        format = detectOpenCodeMcpFormat(parsedDoc);
+      } catch (err) {
+        throw new Error(`${filePath} is not valid JSON/JSONC: ${err.message}`);
+      }
     }
   } else if (!create) {
     return { skipped: true, reason: `missing ${filePath} (will not create)` };
@@ -100,11 +135,41 @@ function mergeOpenCodeMcpFile(filePath, launch, { create = true, existsFn = fs.e
     raw = '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
   }
 
-  const entry = openCodeServerEntry(launch, format);
+  const nextEntry = openCodeServerEntry(launch, format);
   let parentPath;
   if (format === 'mcpServers') parentPath = ['mcpServers'];
   else if (format === 'v2') parentPath = ['mcp', 'servers'];
   else parentPath = ['mcp'];
+
+  let existingEntry = null;
+  if (parsedDoc && typeof parsedDoc === 'object' && !Array.isArray(parsedDoc)) {
+    let cursor = parsedDoc;
+    for (const seg of parentPath) {
+      cursor = cursor && typeof cursor === 'object' && !Array.isArray(cursor) ? cursor[seg] : null;
+    }
+    if (
+      cursor &&
+      typeof cursor === 'object' &&
+      !Array.isArray(cursor) &&
+      Object.prototype.hasOwnProperty.call(cursor, 'astrolabe')
+    ) {
+      existingEntry = cursor.astrolabe;
+    }
+  }
+
+  const useMcpServers = format === 'mcpServers';
+  if (
+    format === 'v1' &&
+    existingEntry &&
+    typeof existingEntry === 'object' &&
+    !Array.isArray(existingEntry) &&
+    typeof existingEntry.enabled === 'boolean'
+  ) {
+    nextEntry.enabled = existingEntry.enabled;
+  }
+  const entry = mergeServerEntry(existingEntry, nextEntry, {
+    envKey: useMcpServers ? 'env' : 'environment',
+  });
 
   const result = upsertJsoncProperty(raw, parentPath, 'astrolabe', entry, { indent: 2 });
   return {
@@ -122,38 +187,53 @@ function mergeOpenCodeMcpFile(filePath, launch, { create = true, existsFn = fs.e
 function detectOpenCode(home, env, { whichFn, existsFn }) {
   const evidence = [];
   if (whichFn('opencode', env)) evidence.push('opencode on PATH');
+  const envConfig = readEnvDir(env, ['OPENCODE_CONFIG'], home);
+  if (envConfig && existsFn(envConfig)) evidence.push(envConfig);
+  const envDir = readEnvDir(env, ['OPENCODE_CONFIG_DIR'], home);
+  if (envDir && existsFn(envDir)) evidence.push(envDir);
+  const xdgConfig = readEnvDir(env, ['XDG_CONFIG_HOME'], home);
+  if (xdgConfig && existsFn(path.join(xdgConfig, 'opencode'))) {
+    evidence.push(path.join(xdgConfig, 'opencode'));
+  }
   if (existsFn(path.join(home, '.config', 'opencode'))) evidence.push('~/.config/opencode/');
   if (existsFn(path.join(home, '.opencode'))) evidence.push('~/.opencode/');
   return { detected: evidence.length > 0, evidence };
 }
 
-function planOpenCodeGuardPlugin(home, existsFn) {
-  // Prefer user-level plugins dir used by OpenCode 1.x on this Mac.
-  const userPlugins = path.join(home, '.config', 'opencode', 'plugins');
-  const filePath = path.join(userPlugins, 'astrolabe-guard.ts');
-  return {
-    kind: 'opencode-guard',
-    filePath,
-    summary: `write OpenCode guard plugin ${filePath}`,
-    apply() {
-      const created = !existsFn(filePath);
-      return {
-        filePath,
-        created,
-        replaced: !created,
-        text: OPENCODE_GUARD_TS,
-        write: null,
-      };
-    },
-  };
+function stripOpenCodeGuardPluginFile(filePath, { existsFn = fs.existsSync } = {}) {
+  if (!existsFn(filePath)) {
+    return { skipped: true, reason: `missing ${filePath}` };
+  }
+  const content = fs.readFileSync(filePath, 'utf8');
+  const isAstrolabePlugin =
+    content.includes('AstrolabeGuard') ||
+    (content.includes('hooks') && content.includes('opencode') && /astrolabe/i.test(content));
+  if (!isAstrolabePlugin) {
+    return { skipped: true, reason: `${filePath} does not look like an Astrolabe guard plugin` };
+  }
+  return { filePath, deleted: true, created: false, replaced: true };
+}
+
+function stripOpenCodeGuardPlugin(
+  home,
+  existsFn = fs.existsSync,
+  { pluginFilePath = null, env = process.env, configDir = null } = {},
+) {
+  const resolveExists = existsFn || fs.existsSync;
+  const filePath = pluginFilePath
+    ? expandHome(pluginFilePath, home)
+    : resolveOpenCodePluginPath(home, env, configDir);
+  return stripOpenCodeGuardPluginFile(filePath, { existsFn: resolveExists });
 }
 
 module.exports = {
-  OPENCODE_GUARD_TS,
+  resolveOpenCodeConfigDir,
+  resolveOpenCodePluginPath,
   resolveOpenCodeConfigPath,
   detectOpenCodeMcpFormat,
   openCodeServerEntry,
   mergeOpenCodeMcpFile,
   detectOpenCode,
-  planOpenCodeGuardPlugin,
+  stripOpenCodeGuardPluginFile,
+  stripOpenCodeGuardPlugin,
 };

@@ -64,7 +64,7 @@ pub(super) fn outline_target(
     };
     let mut matched: Vec<(&str, FileId)> = files
         .iter()
-        .filter(|f| f.path.as_str().contains(filter))
+        .filter(|f| super::query_scope::allows(f.path.as_str()) && f.path.as_str().contains(filter))
         .map(|f| (f.path.as_str(), f.id))
         .collect();
     matched.sort();
@@ -77,7 +77,9 @@ pub(super) fn outline_target(
             id: *id,
             others: Vec::new(),
         }),
-        many => Ok(OutlineTarget::Files(many.iter().map(|(_, id)| *id).collect())),
+        many => Ok(OutlineTarget::Files(
+            many.iter().map(|(_, id)| *id).collect(),
+        )),
     })
 }
 
@@ -671,7 +673,7 @@ def make_client():
         let mut server = AstrolabeServer::new_with_cache_budget(dir.clone(), 8 * 1024 * 1024);
         let index = crate::index::build(&dir).expect("index");
         *server.primary.state.write().unwrap() = IndexState::Ready(Arc::new(index));
-        server.structured_output = false;
+        server.set_structured_output(false);
         (server, dir)
     }
 
