@@ -1785,6 +1785,13 @@ impl IncrementalIndex {
         &self.files
     }
 
+    /// Build-output directories declared by this snapshot's resolvers
+    /// (C# `bin`/`obj`, Dart `.dart_tool`, a tsconfig `outDir`, ...).
+    /// Query-time discovery must not treat files under them as new sources.
+    pub fn declared_excludes(&self) -> Vec<String> {
+        declared_excludes(&self.resolvers)
+    }
+
     /// Authored source files hidden by a declared build-output exclude.
     pub fn excluded_source_paths(&self) -> &[RelPath] {
         &self.excluded_sources

@@ -76,12 +76,21 @@ const REBUILD_BACKOFF: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DiscoveryState {
     pub since: SystemTime,
+    /// When the last completed discovery walk began, and whether it
+    /// overflowed. A query that was waiting on the discovery lock while that
+    /// walk ran reuses its outcome instead of walking the tree again: the
+    /// walk started after the query asked, so it already saw every file that
+    /// existed when the query arrived.
+    last_started: Option<Instant>,
+    last_overflow: Option<usize>,
 }
 
 impl Default for DiscoveryState {
     fn default() -> Self {
         Self {
             since: SystemTime::now(),
+            last_started: None,
+            last_overflow: None,
         }
     }
 }
@@ -1378,6 +1387,7 @@ pub(crate) enum BarrierEffect {
 }
 
 /// What the query-time discovery pass did.
+#[derive(Clone, Copy)]
 enum Discovery {
     Nothing,
     /// New files were found and applied to the live index before answering.
@@ -1394,6 +1404,7 @@ enum Discovery {
 /// a false zero. Only additions are found here (a directory mtime changed);
 /// content edits and deletions stay with the event stream.
 fn discover_new_paths(session: &RootSession) -> Discovery {
+    let requested = Instant::now();
     let index = match &*session.state.read().unwrap_or_else(|e| e.into_inner()) {
         IndexState::Ready(index) => Arc::clone(index),
         _ => return Discovery::Nothing,
@@ -1404,26 +1415,60 @@ fn discover_new_paths(session: &RootSession) -> Discovery {
     if !session.apply_health.lock_or_recover().unapplied.is_empty() {
         return Discovery::Nothing;
     }
-    let mut guard = match session.discovery.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        // Another query is already walking; it applies before it answers.
-        Err(std::sync::TryLockError::WouldBlock) => return Discovery::Nothing,
-    };
+    // Wait for an in-flight discovery instead of skipping it: skipping let a
+    // concurrent query answer from an index the other walk had not updated
+    // yet, and report it fresh.
+    let mut guard = session.discovery.lock_or_recover();
+    if guard
+        .last_started
+        .is_some_and(|started| started >= requested)
+    {
+        return match guard.last_overflow {
+            Some(found) => Discovery::Overflow(found),
+            None => Discovery::Nothing,
+        };
+    }
+    // Paths the watcher already reported belong to the barrier's own repair
+    // (or stay pending for the next call when a delta arrived during a
+    // repair). Discovery is only the backstop for files no event announced.
+    let reserved: std::collections::BTreeSet<RelPath> = session
+        .freshness
+        .lock_or_recover()
+        .as_ref()
+        .map(|log| log.snapshot().suspects.into_iter().collect())
+        .unwrap_or_default();
+    let declared = index.declared_excludes();
     let opts = astrolabe_core::scan::ScanOptions::default();
-    let found = match astrolabe_core::scan::discover_new_files(
+    // Captured before the walk (the slack in `walk_since` covers coarse
+    // directory timestamps) so a file created while we were walking is
+    // caught next time instead of being sealed over.
+    let walk_started_wall = SystemTime::now();
+    let walk_started = Instant::now();
+    let found = astrolabe_core::scan::discover_new_files(
         &session.root,
         &opts,
         guard.walk_since(),
         session.knobs.barrier_max,
-        |rel| index.admitted_paths().binary_search(rel).is_ok(),
-    ) {
-        Ok(found) => found,
-        Err(overflow) => return Discovery::Overflow(overflow.found),
+        |rel| {
+            index.admitted_paths().binary_search(rel).is_ok()
+                || reserved.contains(rel)
+                || astrolabe_core::scan::path_under_excludes(rel, &declared)
+        },
+    );
+    guard.last_started = Some(walk_started);
+    let found = match found {
+        Ok(found) => {
+            guard.since = walk_started_wall;
+            guard.last_overflow = None;
+            found
+        }
+        Err(overflow) => {
+            // Keep `since`: the overflowed files must still be candidates
+            // until the background rebuild has indexed them.
+            guard.last_overflow = Some(overflow.found);
+            return Discovery::Overflow(overflow.found);
+        }
     };
-    // Captured before the walk (plus slack) so a file created while we were
-    // walking is caught next time instead of being sealed over.
-    guard.since = SystemTime::now();
     if found.is_empty() {
         return Discovery::Nothing;
     }
@@ -1476,15 +1521,19 @@ fn discovery_effect(
 
 /// Query-time freshness barrier.
 pub(crate) fn run_barrier(session: &Arc<RootSession>) -> BarrierEffect {
-    // Runs without a watcher too: with `watch = false` this is the only way a
-    // file created after the cold build becomes searchable.
-    let discovery = discover_new_paths(session);
-    let log = {
-        let g = session.freshness.lock_or_recover();
-        match g.as_ref() {
-            Some(log) => Arc::clone(log),
-            None => return discovery_effect(session, discovery, BarrierEffect::None),
-        }
+    let log = session.freshness.lock_or_recover().clone();
+    let Some(log) = log else {
+        // Runs without a watcher too: with `watch = false` this is the only
+        // way a file created after the cold build becomes searchable.
+        let discovery = discover_new_paths(session);
+        let effect = discovery_effect(session, discovery, BarrierEffect::None);
+        return match (effect, settle_unapplied(session)) {
+            (effect, None) => effect,
+            (BarrierEffect::None, Some(note)) => BarrierEffect::StaleNote(note),
+            (BarrierEffect::StaleNote(first), Some(note)) => {
+                BarrierEffect::StaleNote(format!("{first}\n{note}"))
+            }
+        };
     };
 
     let started = Instant::now();
@@ -1561,12 +1610,27 @@ pub(crate) fn run_barrier(session: &Arc<RootSession>) -> BarrierEffect {
         }
         stale => stale,
     };
+    // Discovery runs after the watcher repair and its post-repair check, so
+    // it cannot apply a delta that repair observed and left pending. It only
+    // picks up files the watcher never reported (see `discover_new_paths`).
+    let discovery = discover_new_paths(session);
+    let effect = discovery_effect(session, discovery, effect);
+    // A change observed while discovery itself was applying must not be
+    // reported fresh either; it stays pending for the next call.
+    let effect = match effect {
+        BarrierEffect::None if matches!(discovery, Discovery::Applied) => {
+            let remaining = log.snapshot();
+            if remaining.distrusted || !remaining.suspects.is_empty() {
+                BarrierEffect::StaleNote(staleness_note(remaining.suspects.len()))
+            } else {
+                BarrierEffect::None
+            }
+        }
+        effect => effect,
+    };
     // A repair (or an earlier watcher batch) whose apply failed is tracked
     // in `apply_health`, not lost: retry it, and say so while it is missing.
-    match (
-        discovery_effect(session, discovery, effect),
-        settle_unapplied(session),
-    ) {
+    match (effect, settle_unapplied(session)) {
         (effect, None) => effect,
         (BarrierEffect::None, Some(note)) => BarrierEffect::StaleNote(note),
         (BarrierEffect::StaleNote(first), Some(note)) => {
@@ -2574,6 +2638,119 @@ mod tests {
         let note = barrier_note(&session).expect("overflow must be reported, not repaired");
         assert!(note.contains("appeared on disk"), "{note}");
         assert!(note.contains("confidence: unknown"), "{note}");
+        session.teardown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_without_watcher_indexes_a_new_file() {
+        let dir = unique_temp_dir();
+        std::fs::write(dir.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        // watch_mode None: no watcher, discovery is the only path.
+        let session = ready_session(&dir);
+        assert!(session.freshness.lock().unwrap().is_none());
+        std::fs::write(dir.join("b.py"), "def beta():\n    return 2\n").unwrap();
+        assert_eq!(barrier_note(&session), None);
+        assert!(has_symbol(&session, "beta"));
+        session.teardown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_records_its_boundary_before_walking() {
+        let dir = unique_temp_dir();
+        std::fs::write(dir.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        // Enough directories that the walk takes measurable time.
+        for i in 0..3000 {
+            let sub = dir.join(format!("d{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("m.py"), "def m():\n    return 1\n").unwrap();
+        }
+        let session = ready_session(&dir);
+        let before = SystemTime::now();
+        assert_eq!(barrier_note(&session), None);
+        let after = SystemTime::now();
+        let since = session.discovery.lock().unwrap().since;
+        let elapsed = after.duration_since(before).unwrap();
+        assert!(
+            since <= before + elapsed / 2,
+            "discovery boundary must be captured before the walk, not after it"
+        );
+        session.teardown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_ignores_resolver_declared_build_output() {
+        let dir = unique_temp_dir();
+        std::fs::create_dir_all(dir.join("lib/bin")).unwrap();
+        std::fs::write(
+            dir.join("lib/Lib.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n</Project>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lib/Widget.cs"),
+            "namespace Acme.Lib;\nclass Widget {}\n",
+        )
+        .unwrap();
+        let knobs = McpKnobs {
+            watch_mode: None,
+            barrier_max: 1,
+            parse_cache_bytes: DEFAULT_PARSE_CACHE_BYTES,
+            ..McpKnobs::default()
+        };
+        let session = RootSession::new(dir.clone(), knobs, 8 * 1024 * 1024);
+        let persist = crate::reindex::refresh_leader(&session.indexer_lock, &session.root);
+        let cold = build_index(&session.root, persist, session.knobs.parse_cache_bytes);
+        assert!(matches!(cold, IndexState::Ready(_)));
+        *session.state.write().unwrap() = cold;
+
+        // Build output under the declared `lib/bin` exclude: never indexed,
+        // so it must not count toward the inline discovery cap either.
+        for i in 0..3 {
+            std::fs::write(
+                dir.join(format!("lib/bin/Generated{i}.cs")),
+                format!("namespace Acme.Lib;\nclass Generated{i} {{}}\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            barrier_note(&session),
+            None,
+            "build output must not trigger discovery overflow"
+        );
+        assert!(!has_symbol(&session, "Generated0"));
+        session.teardown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_query_waits_for_in_flight_discovery() {
+        let dir = unique_temp_dir();
+        std::fs::write(dir.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        let session = ready_session(&dir);
+        std::fs::write(dir.join("b.py"), "def beta():\n    return 2\n").unwrap();
+        // Stand in for another query that is in the middle of discovery.
+        let held = session.discovery.lock().unwrap();
+        let worker_session = Arc::clone(&session);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let effect = run_barrier(&worker_session);
+            tx.send(()).unwrap();
+            effect
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a query must not answer while another discovery is in flight"
+        );
+        drop(held);
+        let effect = worker.join().unwrap();
+        assert!(matches!(effect, BarrierEffect::None));
+        assert!(
+            has_symbol(&session, "beta"),
+            "the waiting query must see the file discovery was looking for"
+        );
         session.teardown();
         let _ = std::fs::remove_dir_all(&dir);
     }
