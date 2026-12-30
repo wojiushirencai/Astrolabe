@@ -345,6 +345,26 @@ impl RepoIndex {
         }
     }
 
+    /// Admitted files in this snapshot: repo-relative, sorted. Query-time
+    /// discovery diffs the disk against this list; the static test index
+    /// keeps no admitted set.
+    pub(crate) fn admitted_paths(&self) -> &[astrolabe_core::types::RelPath] {
+        match &self.inner {
+            InnerIndex::Incremental(inc) => inc.admitted_paths(),
+            #[cfg(test)]
+            InnerIndex::Static { .. } => &[],
+        }
+    }
+
+    /// Resolver-declared build-output directories of this snapshot.
+    pub(crate) fn declared_excludes(&self) -> Vec<String> {
+        match &self.inner {
+            InnerIndex::Incremental(inc) => inc.declared_excludes(),
+            #[cfg(test)]
+            InnerIndex::Static { .. } => Vec::new(),
+        }
+    }
+
     pub fn file(&self, id: FileId) -> Option<&CodeFile> {
         // `.rev()` above makes the first file with this id win, as `find` did.
         let pos = *self.names().file_pos.get(&id)?;
