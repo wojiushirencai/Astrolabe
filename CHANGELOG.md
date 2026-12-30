@@ -6,6 +6,66 @@ npm 已发布为 `@zlnap/astrolabe`；crates.io 尚未发布。tag 与 release �
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-30
+
+### 中文
+
+#### 新增：未绑定工作区的按需索引模式与客户端自动识别（Added，#145）
+- **未绑定工作区的按需模式**：GUI MCP 宿主（如 Antigravity App、Cursor）从 `/`、用户主目录或其他不可直接索引的目录以非 TTY stdio 启动时，服务端不再进入启动失败状态，而是暴露全部 7 个工具，调用时传入 `index_root` 即可按需索引（最多常驻 3 个仓库），且不会索引启动目录。缺少 `index_root` 时返回明确的操作提示。交互式终端启动仍以退出码 `2` 拒绝此类目录。修复启动失败时初始化提示中出现临时目录路径的问题。
+- **根据 `clientInfo` 自动识别客户端**：未显式设置 `--context` 或 `ASTROLABE_CONTEXT` 时，在 MCP `initialize` 阶段识别 Claude Code、Cursor 和 Codex，并据此调整提示词、工具列表与输出格式；显式配置优先。
+- **通用的默认提示词**：Claude Code 专属的 `ToolSearch` 引导仅在 `claude-code` 上下文输出，`default` 及其他客户端使用列出 7 个标准工具名的通用提示词。
+- **共享索引协议升级**：新增 follower 向 leader 同步客户端上下文的请求，`shared_index` IPC 协议由 `PROTO = 3` 升级为 `PROTO = 4`。新旧版本进程不会共享同一个索引，新进程会独立索引；建议升级后重启正在使用 Astrolabe 的客户端。
+
+#### 新增：查询时发现 watcher 遗漏的新文件（Added，#133）
+- **查询时补充索引新文件**：启用文件监听时，查询会寻找已存在于磁盘、但因 watcher 遗漏创建事件（如轮询间隔、网络挂载或事件队列溢出）而未进入索引的新文件，并在返回结果前将其加入索引。新文件遵循与初始扫描相同的收录规则，跳过构建输出目录；文件内容修改和删除仍由 watcher 事件处理。无需新增配置。
+- **控制扫描频率与批量大小**：最多每 5 秒（`FRESH_WINDOW`）遍历一次目录树，期间的查询复用上一次结果。发现的新文件超过 `ASTROLABE_BARRIER_MAX`（默认 64）时，不再逐个内联索引，而是提示索引可能已过期（stale）并触发后台重建。
+
+#### 修复：14 种客户端的无损 `setup` 与 GUI LSP 环境（Fixed，#145）
+- **重跑 `astrolabe setup` 保留用户配置**：14 种客户端中的 13 个可写客户端会保留已有的 `env` / `environment`、禁用状态、用户固定的 `cwd`、超时设置和自定义字段；Codex 与 Grok 的 TOML 配置同时保留注释及 `[mcp_servers.astrolabe.env]` 子表。Deep Seek Harness 仍需在其界面中配置 MCP。
+- **GUI 客户端共享 LSP 环境**：Antigravity、Cursor、Windsurf、Cline、Roo、Continue 和 ZCode 统一写入补全后的开发工具 `PATH`、`ASTROLABE_LSP_TIMEOUT=300`，以及探测到的 `ASTROLABE_LSP_PYTHON`，改善 GUI 环境下找不到语言服务器的问题。
+- **空配置与输出脱敏**：空文件、仅含空白或仅含注释的 JSON / JSONC 配置按空对象处理；Antigravity 的空旧配置文件不再触发迁移提示。`setup` 预览会隐藏 `PATH` 和 `ASTROLABE_*` 以外的环境变量值，包括 TOML 配置中的值。
+
+#### 修复：关闭竞态与跨仓分页（Fixed，#145）
+- 关闭服务时不再创建新的索引会话，修复关闭索引与创建会话之间的竞态；不同 `index_root` 的分页状态相互隔离。
+
+#### Windows 测试修复（#146）
+- 调整 `teardown_cancels_an_in_flight_cold_build` 的测试数据和时间阈值，降低 Windows CI 上的时序偶发失败，仅涉及测试。
+
+#### 安装与升级
+```bash
+npm i -g @zlnap/astrolabe@0.19.0
+astrolabe setup
+```
+
+### English
+
+#### Added: unattached on-demand mode and client auto-detection (#145)
+- **Unattached on-demand mode**: when a GUI MCP host (such as the Antigravity App or Cursor) starts Astrolabe over non-TTY stdio from `/`, the home directory, or another directory that cannot be indexed directly, the server no longer enters a startup-failure state. It exposes all 7 tools and indexes a repository on demand when a call passes `index_root` (up to 3 resident repositories), without indexing the startup directory. Calls without `index_root` return an actionable error. Interactive terminal launches still reject such directories with exit code `2`. Startup-failure initialization instructions no longer include the temporary directory path.
+- **Auto-detect the client from `clientInfo`**: when neither `--context` nor `ASTROLABE_CONTEXT` is set, Astrolabe detects Claude Code, Cursor, and Codex during MCP `initialize` and adapts its instructions, tool list, and output format accordingly. Explicit configuration takes precedence.
+- **Client-agnostic default instructions**: Claude Code-specific `ToolSearch` guidance is now emitted only for the `claude-code` context; `default` and other clients receive generic instructions listing the 7 canonical tool names.
+- **Shared index protocol upgrade**: followers can now forward their client context to the leader, and the `shared_index` IPC protocol is bumped from `PROTO = 3` to `PROTO = 4`. Old and new versions do not share an index; the new process indexes independently. Restart clients that use Astrolabe after upgrading.
+
+#### Added: query-time discovery of new files the watcher missed (#133)
+- **Index missed new files at query time**: when file watching is enabled, queries look for files that exist on disk but are absent from the index because the watcher missed their creation (for example during a polling interval, on a network mount, or after event queue overflow), and add them to the index before answering. New files follow the same admission rules as the initial scan, and build-output directories are skipped; content edits and deletions remain handled by watcher events. No new configuration is required.
+- **Bounded scan frequency and batch size**: the directory tree is walked at most once every 5 seconds (`FRESH_WINDOW`), and queries in between reuse the previous result. If more than `ASTROLABE_BARRIER_MAX` new files (default 64) are found, they are not indexed inline; the response reports that the index may be stale and triggers a background rebuild.
+
+#### Fixed: lossless `setup` for 14 clients and GUI LSP environment (#145)
+- **Rerunning `astrolabe setup` preserves user settings**: the 13 writable clients out of 14 now keep existing `env` / `environment`, disabled state, user-pinned `cwd`, timeouts, and custom fields. Codex and Grok TOML configs also keep comments and the `[mcp_servers.astrolabe.env]` subtable. Deep Seek Harness still requires configuring MCP in its own UI.
+- **Shared LSP environment for GUI clients**: Antigravity, Cursor, Windsurf, Cline, Roo, Continue, and ZCode now receive a `PATH` extended with common development tool directories, `ASTROLABE_LSP_TIMEOUT=300`, and the detected `ASTROLABE_LSP_PYTHON`, making language servers easier to find in GUI environments.
+- **Empty configs and redacted previews**: JSON / JSONC configs that are empty or contain only whitespace or comments are treated as empty objects; an empty legacy Antigravity config no longer triggers a migration notice. `setup` previews redact environment variable values other than `PATH` and `ASTROLABE_*`, including values in TOML configs.
+
+#### Fixed: shutdown race and cross-repository paging (#145)
+- Shutdown no longer allows new indexing sessions to be created, fixing a race between shutting down indexing and creating sessions. Paging state is isolated between different `index_root` values.
+
+#### Windows test fix (#146)
+- Adjusted the fixture and timing threshold of `teardown_cancels_an_in_flight_cold_build` to reduce timing-related flakes on Windows CI. Test-only change.
+
+#### Install or upgrade
+```bash
+npm i -g @zlnap/astrolabe@0.19.0
+astrolabe setup
+```
+
 ## [0.18.2] - 2026-12-23
 
 ### 中文
