@@ -126,9 +126,9 @@ pub trait DiagnosticClient: Send + Sync {
 
 /// [`DiagnosticClient`] adapter over the pooled [`LanguageServer`] trait.
 ///
-/// Treats `diagnostics()` as a pull. There is no push channel on this path, so
-/// a pull timeout or protocol error degrades to [`Confidence::Unknown`] rather
-/// than looking like a clean file.
+/// Treats `diagnostics()` as a pull and delegates push fallback to
+/// [`LanguageServer::wait_push_diagnostics`]. A push timeout or protocol error
+/// degrades to [`Confidence::Unknown`] rather than looking like a clean file.
 pub struct ServerAdapter<'a> {
     pub server: &'a dyn LanguageServer,
 }
@@ -151,8 +151,8 @@ impl DiagnosticClient for ServerAdapter<'_> {
         Ok(())
     }
 
-    fn wait_push(&self, _path: &RelPath, _timeout: Duration) -> Result<PushWait, LspError> {
-        Ok(PushWait::NeverReceived)
+    fn wait_push(&self, path: &RelPath, timeout: Duration) -> Result<PushWait, LspError> {
+        self.server.wait_push_diagnostics(path, timeout)
     }
 }
 
@@ -1107,5 +1107,78 @@ mod tests {
         };
         let converted = from_lsp_diagnostic(RelPath::new("a.rs"), &lsp);
         assert_eq!(converted.severity, Severity::Error);
+    }
+
+    struct PushOnlyServer {
+        push: PushWait,
+    }
+
+    impl LanguageServer for PushOnlyServer {
+        fn language(&self) -> crate::types::Language {
+            crate::types::Language::Dart
+        }
+        fn references(
+            &self,
+            _path: &RelPath,
+            _position: Position,
+        ) -> Result<Vec<crate::lsp::Location>, LspError> {
+            Ok(Vec::new())
+        }
+        fn definition(
+            &self,
+            _path: &RelPath,
+            _position: Position,
+        ) -> Result<Vec<crate::lsp::Location>, LspError> {
+            Ok(Vec::new())
+        }
+        fn hover(
+            &self,
+            _path: &RelPath,
+            _position: Position,
+        ) -> Result<serde_json::Value, LspError> {
+            Ok(serde_json::Value::Null)
+        }
+        fn diagnostics(&self, _path: &RelPath) -> Result<Vec<Diagnostic>, LspError> {
+            Err(LspError::Protocol("Method not found".into()))
+        }
+        fn wait_push_diagnostics(
+            &self,
+            _path: &RelPath,
+            _timeout: Duration,
+        ) -> Result<PushWait, LspError> {
+            Ok(match &self.push {
+                PushWait::Received(items) => PushWait::Received(items.clone()),
+                PushWait::NeverReceived => PushWait::NeverReceived,
+            })
+        }
+        fn prepare_rename(
+            &self,
+            _path: &RelPath,
+            _position: Position,
+            _new_name: &str,
+        ) -> Result<crate::lsp::WorkspaceEdit, LspError> {
+            Ok(crate::lsp::WorkspaceEdit::default())
+        }
+        fn memory_bytes(&self) -> Option<u64> {
+            None
+        }
+        fn shutdown(&self) -> Result<(), LspError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn query_server_delegates_to_push_diagnostics_for_clean_file() {
+        let server = PushOnlyServer {
+            push: PushWait::Received(Vec::new()),
+        };
+        let result = query_server(
+            Some(&server),
+            &RelPath::new("lib/main.dart"),
+            FetchOptions::default(),
+        );
+        assert_eq!(result.confidence, Confidence::Exact);
+        assert!(result.value.is_empty());
+        assert!(result.note.is_none());
     }
 }
