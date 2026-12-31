@@ -1821,15 +1821,11 @@ pub(crate) fn repair_stale_indexed_paths(
     {
         return StaleDiskRepair::Clean;
     }
-    // Respect distrusted event streams and unapplied-file retry throttling.
-    if session
-        .freshness
-        .lock_or_recover()
-        .as_ref()
-        .is_some_and(|log| log.snapshot().distrusted)
-    {
-        return StaleDiskRepair::Clean;
-    }
+    // A distrusted event stream (e.g. Linux inotify reports a plain file
+    // deletion as a tree change, which latches distrust and hides suspects)
+    // says the watcher may have missed changes; that is exactly when the
+    // direct disk comparison is needed, so it is not skipped here.
+    // Respect unapplied-file retry throttling.
     if !session.apply_health.lock_or_recover().unapplied.is_empty() {
         return StaleDiskRepair::Clean;
     }
