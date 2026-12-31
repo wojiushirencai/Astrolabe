@@ -135,7 +135,7 @@ pub fn unattached_instructions(context_name: &str, startup_root: &Path, reason: 
     let suffix = if reason.ends_with('.') { "" } else { "." };
     let header = format!(
         "Astrolabe is running in unattached (on-demand) mode: {reason}{suffix}\n\
-         Pass index_root (absolute path to a git repository or directory with .astrolabe/project.yml) on every tool call (all 7 tools are read-only — batch independent calls in parallel in one turn)."
+         Pass index_root (absolute path to a git repository, multi-repo workspace directory, or directory with .astrolabe/project.yml) on every tool call (all 7 tools are read-only — batch independent calls in parallel in one turn). Skip Astrolabe if this session has no local workspace or filesystem access."
     );
     let rest = base.split_once("\n\n").map(|(_, tail)| tail).unwrap_or("");
     let updated_rest = rest.replace(SINGLE_REPO_INDEX_RULE, UNATTACHED_INDEX_RULE);
