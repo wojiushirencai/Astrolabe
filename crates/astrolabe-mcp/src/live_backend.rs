@@ -682,22 +682,60 @@ impl PreciseCapability for LiveBackend {
     /// for the language (in this session, or the shared gopls daemon), or
     /// with `ASTROLABE_DIAGNOSTICS=lsp`. Otherwise the toolchain / parser
     /// answers (`diag_toolchain`) and nothing memory-heavy starts.
+    ///
+    /// When borrowing a resident server opportunistically (`lsp=false`), a
+    /// busy server or push timeout falls back to `diag_toolchain` instead of
+    /// returning `Unknown` so an active LSP session never degrades default
+    /// diagnostics. Explicit `lsp=true` always reports the server's answer.
     fn diagnostics_with(&self, path: &str, lsp: bool) -> Precise<Vec<Diagnostic>> {
         let rel = RelPath::new(path);
         let Some(language) = server_language(&self.root, path) else {
             return Precise::unknown(Vec::new(), unknown_language("diagnostics", path));
         };
-        let use_server = lsp
-            || crate::diag_toolchain::lsp_by_default()
-            || self.pool.is_resident(language)
-            || (language == Language::Go && crate::diag_toolchain::gopls_daemon_running());
-        if !use_server {
+        let explicit_lsp = lsp || crate::diag_toolchain::lsp_by_default();
+        let gopls_daemon = !explicit_lsp
+            && language == Language::Go
+            && crate::diag_toolchain::gopls_daemon_running();
+        let resident_guard = if !explicit_lsp && !gopls_daemon {
+            self.pool.try_acquire_resident(language)
+        } else {
+            None
+        };
+        let opportunistic_lsp = !explicit_lsp && (gopls_daemon || resident_guard.is_some());
+        if !explicit_lsp && !opportunistic_lsp {
             return crate::diag_toolchain::check(&self.root, &rel, language);
         }
-        match self.with_server(language, |server| {
+        let query_guard = |server: Option<&dyn LanguageServer>| {
+            if opportunistic_lsp && server.is_some_and(|s| s.is_busy()) {
+                return Precise::unknown(Vec::new(), "resident language server is still indexing");
+            }
             query_server(server, &rel, FetchOptions::default())
-        }) {
-            Ok(result) => result,
+        };
+        let server_result = match resident_guard {
+            Some(guard) => Ok(query_guard(Some(&guard))),
+            None => self.with_server(language, query_guard),
+        };
+        match server_result {
+            Ok(result) if result.confidence != Confidence::Unknown || explicit_lsp => result,
+            Ok(unknown) => {
+                let mut fallback = crate::diag_toolchain::check(&self.root, &rel, language);
+                if let Some(reason) = unknown.note.filter(|n| !n.is_empty()) {
+                    let note = fallback.note.get_or_insert_with(String::new);
+                    if !note.is_empty() {
+                        note.push('\n');
+                    }
+                    note.push_str(&format!("Resident LSP skipped/timed out ({reason})."));
+                }
+                fallback
+            }
+            Err(err) if opportunistic_lsp => {
+                tracing::debug!(
+                    language = language.name(),
+                    error = %err,
+                    "opportunistic LSP diagnostics failed; falling back to toolchain"
+                );
+                crate::diag_toolchain::check(&self.root, &rel, language)
+            }
             // Distinguish missing LSP vs timeout the same way as query_server.
             Err(error) => Precise::unknown(
                 Vec::new(),
@@ -2867,6 +2905,161 @@ mod diagnostics_source_tests {
         ));
         let r = serverless.diagnostics_with("p/a.go", true);
         assert_eq!(r.confidence, Confidence::Unknown, "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct StubDiagServer {
+        language: Language,
+        busy: bool,
+        pull_err: bool,
+    }
+
+    impl LanguageServer for StubDiagServer {
+        fn language(&self) -> Language {
+            self.language
+        }
+        fn is_busy(&self) -> bool {
+            self.busy
+        }
+        fn references(&self, _p: &RelPath, _pos: Position) -> Result<Vec<Location>, LspError> {
+            Ok(Vec::new())
+        }
+        fn definition(&self, _p: &RelPath, _pos: Position) -> Result<Vec<Location>, LspError> {
+            Ok(Vec::new())
+        }
+        fn hover(&self, _p: &RelPath, _pos: Position) -> Result<serde_json::Value, LspError> {
+            Ok(serde_json::Value::Null)
+        }
+        fn diagnostics(&self, _p: &RelPath) -> Result<Vec<Diagnostic>, LspError> {
+            if self.pull_err {
+                Err(LspError::Protocol("Method not found".into()))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn prepare_rename(
+            &self,
+            _p: &RelPath,
+            _pos: Position,
+            _n: &str,
+        ) -> Result<astrolabe_core::lsp::WorkspaceEdit, LspError> {
+            Ok(astrolabe_core::lsp::WorkspaceEdit::default())
+        }
+        fn memory_bytes(&self) -> Option<u64> {
+            None
+        }
+        fn shutdown(&self) -> Result<(), LspError> {
+            Ok(())
+        }
+    }
+
+    struct StubFactory {
+        busy: bool,
+        pull_err: bool,
+    }
+
+    impl astrolabe_core::lsp::pool::ServerFactory for StubFactory {
+        fn start(&self, language: Language) -> Result<Box<dyn LanguageServer>, LspError> {
+            Ok(Box::new(StubDiagServer {
+                language,
+                busy: self.busy,
+                pull_err: self.pull_err,
+            }))
+        }
+    }
+
+    #[test]
+    fn resident_busy_or_timeout_lsp_falls_back_when_lsp_flag_is_false() {
+        if crate::diag_toolchain::lsp_by_default() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "astrolabe-lb-resident-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.dart"), "void main() {}\n").unwrap();
+
+        // 1. Busy resident server: lsp=false skips waiting and falls back to syntax check,
+        //    while explicit lsp=true still asks the server (returning Unknown here).
+        let mut busy_backend = LiveBackend::new(dir.clone());
+        busy_backend.pool = Arc::new(LspPool::with_factory_and_config(
+            StubFactory {
+                busy: true,
+                pull_err: true,
+            },
+            LspPoolConfig {
+                ready_timeout: std::time::Duration::ZERO,
+                ..LspPoolConfig::default()
+            },
+        ));
+        let _ = busy_backend.pool.acquire(Language::Dart).unwrap();
+        assert!(busy_backend.pool.is_resident(Language::Dart));
+        let res = busy_backend.diagnostics_with("main.dart", false);
+        assert_eq!(res.confidence, Confidence::Syntactic, "{res:?}");
+        assert!(
+            res.note.as_deref().unwrap_or("").contains("still indexing"),
+            "{res:?}"
+        );
+        let res_busy_explicit = busy_backend.diagnostics_with("main.dart", true);
+        assert_eq!(
+            res_busy_explicit.confidence,
+            Confidence::Unknown,
+            "{res_busy_explicit:?}"
+        );
+
+        // 2. Idle resident server whose pull fails and never pushes:
+        //    lsp=false falls back to Syntactic, while explicit lsp=true reports Unknown.
+        let mut timeout_backend = LiveBackend::new(dir.clone());
+        timeout_backend.pool = Arc::new(LspPool::with_factory_and_config(
+            StubFactory {
+                busy: false,
+                pull_err: true,
+            },
+            LspPoolConfig {
+                ready_timeout: std::time::Duration::ZERO,
+                ..LspPoolConfig::default()
+            },
+        ));
+        let _ = timeout_backend.pool.acquire(Language::Dart).unwrap();
+        assert!(timeout_backend.pool.is_resident(Language::Dart));
+        let res_default = timeout_backend.diagnostics_with("main.dart", false);
+        assert_eq!(
+            res_default.confidence,
+            Confidence::Syntactic,
+            "{res_default:?}"
+        );
+        let res_explicit = timeout_backend.diagnostics_with("main.dart", true);
+        assert_eq!(
+            res_explicit.confidence,
+            Confidence::Unknown,
+            "{res_explicit:?}"
+        );
+
+        // 3. Idle resident server that answers cleanly: lsp=false borrows it and returns Exact.
+        let mut ready_backend = LiveBackend::new(dir.clone());
+        ready_backend.pool = Arc::new(LspPool::with_factory_and_config(
+            StubFactory {
+                busy: false,
+                pull_err: false,
+            },
+            LspPoolConfig {
+                ready_timeout: std::time::Duration::ZERO,
+                ..LspPoolConfig::default()
+            },
+        ));
+        let _ = ready_backend.pool.acquire(Language::Dart).unwrap();
+        let res_borrowed = ready_backend.diagnostics_with("main.dart", false);
+        assert_eq!(
+            res_borrowed.confidence,
+            Confidence::Exact,
+            "{res_borrowed:?}"
+        );
+
+        busy_backend.pool.shutdown();
+        timeout_backend.pool.shutdown();
+        ready_backend.pool.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

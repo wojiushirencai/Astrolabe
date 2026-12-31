@@ -201,6 +201,18 @@ pub trait LanguageServer: Send + Sync {
     /// arrive.
     fn diagnostics(&self, path: &RelPath) -> Result<Vec<Diagnostic>, LspError>;
 
+    /// Wait up to `timeout` for a `textDocument/publishDiagnostics`
+    /// notification for `path` (including an empty diagnostic list, which
+    /// confirms a clean file). Defaults to [`diagnostics::PushWait::NeverReceived`]
+    /// for implementations without a push channel.
+    fn wait_push_diagnostics(
+        &self,
+        _path: &RelPath,
+        _timeout: std::time::Duration,
+    ) -> Result<diagnostics::PushWait, LspError> {
+        Ok(diagnostics::PushWait::NeverReceived)
+    }
+
     /// Compute (but do not apply) a rename.
     fn prepare_rename(
         &self,

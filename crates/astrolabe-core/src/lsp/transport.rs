@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,14 @@ pub struct LspTransport {
     writer: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Latest `textDocument/publishDiagnostics` payload and optional document
+/// version, kept under one lock so clears and reads never observe a torn pair.
+#[derive(Clone)]
+struct PublishedDiagnostics {
+    diagnostics: Vec<lsp_types::Diagnostic>,
+    version: Option<i64>,
+}
+
 struct Shared {
     spec: ServerSpec,
     pid: u32,
@@ -95,8 +103,8 @@ struct Shared {
     pending: Mutex<HashMap<u64, mpsc::Sender<Result<Value, LspError>>>>,
     next_id: AtomicU64,
     life: AtomicU8,
-    diagnostics: Mutex<HashMap<String, Vec<lsp_types::Diagnostic>>>,
-    diag_versions: Mutex<HashMap<String, i64>>,
+    diagnostics: Mutex<HashMap<String, PublishedDiagnostics>>,
+    diag_cv: Condvar,
     notifications: Mutex<Vec<(String, Value)>>,
     initialize_result: Mutex<Option<Value>>,
     workspace_folders: Mutex<Option<Value>>,
@@ -253,7 +261,7 @@ impl LspTransport {
             next_id: AtomicU64::new(1),
             life: AtomicU8::new(LIFE_RUNNING),
             diagnostics: Mutex::new(HashMap::new()),
-            diag_versions: Mutex::new(HashMap::new()),
+            diag_cv: Condvar::new(),
             notifications: Mutex::new(Vec::new()),
             saw_progress: AtomicBool::new(false),
             active_progress: Mutex::new(HashSet::new()),
@@ -385,11 +393,24 @@ impl LspTransport {
     /// Latest `textDocument/publishDiagnostics` per document URI.
     /// `version` the server attached to its last publish for `uri`, if any.
     pub fn published_diagnostic_version(&self, uri: &str) -> Option<i64> {
-        lock(&self.shared.diag_versions).get(uri).copied()
+        lock(&self.shared.diagnostics)
+            .get(uri)
+            .and_then(|entry| entry.version)
     }
 
     pub fn published_diagnostics(&self) -> HashMap<String, Vec<lsp_types::Diagnostic>> {
-        lock(&self.shared.diagnostics).clone()
+        lock(&self.shared.diagnostics)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.diagnostics.clone()))
+            .collect()
+    }
+
+    /// Clear any cached `publishDiagnostics` entry for `path`/`uri` before
+    /// sending `didChange` or `didClose` so push-only servers that omit
+    /// `version` cannot serve stale diagnostics from an older edit.
+    pub(crate) fn clear_published_diagnostics(&self, uri: &str, path: &RelPath, root: &Path) {
+        let mut diags = lock(&self.shared.diagnostics);
+        diags.retain(|k, _| k.as_str() != uri && uri_to_rel(k, root).as_ref() != Some(path));
     }
 
     /// Whether the server has background work outstanding.
@@ -709,6 +730,12 @@ impl LspTransport {
         if previous == LIFE_DEAD {
             self.shared.life.store(LIFE_DEAD, Ordering::SeqCst);
         }
+        // Wake any `wait_push_diagnostics` caller immediately instead of making
+        // it block through `reap_child`'s shutdown grace window.
+        {
+            let _guard = lock(&self.shared.diagnostics);
+        }
+        self.shared.diag_cv.notify_all();
         {
             *lock(&self.shared.stdin) = None;
         }
@@ -1010,9 +1037,12 @@ impl LspSession {
             Ok(bytes) => crate::text::decode_source(bytes),
             Err(err) => {
                 if opened.remove(&key).is_some() {
+                    let uri = self.file_uri(path);
+                    self.transport
+                        .clear_published_diagnostics(&uri, path, &self.root);
                     let _ = self.transport.notify(
                         "textDocument/didClose",
-                        json!({ "textDocument": { "uri": self.file_uri(path) } }),
+                        json!({ "textDocument": { "uri": uri } }),
                     );
                 }
                 return Err(LspError::Protocol(format!(
@@ -1030,9 +1060,13 @@ impl LspSession {
                 .map(|(k, _)| k.clone());
             if let Some(old) = oldest {
                 opened.remove(&old);
+                let old_rel = RelPath::new(old);
+                let old_uri = self.file_uri(&old_rel);
+                self.transport
+                    .clear_published_diagnostics(&old_uri, &old_rel, &self.root);
                 let _ = self.transport.notify(
                     "textDocument/didClose",
-                    json!({ "textDocument": { "uri": self.file_uri(&RelPath::new(old)) } }),
+                    json!({ "textDocument": { "uri": old_uri } }),
                 );
             }
         }
@@ -1044,10 +1078,13 @@ impl LspSession {
             Some(doc) if doc.hash == hash => Ok(()),
             Some(doc) => {
                 let version = doc.version + 1;
+                let uri = self.file_uri(path);
+                self.transport
+                    .clear_published_diagnostics(&uri, path, &self.root);
                 self.transport.notify(
                     "textDocument/didChange",
                     json!({
-                        "textDocument": { "uri": self.file_uri(path), "version": version },
+                        "textDocument": { "uri": uri, "version": version },
                         "contentChanges": [ { "text": text } ],
                     }),
                 )?;
@@ -1145,10 +1182,14 @@ impl LspSession {
     }
 
     fn close_if_open(&self, path: &RelPath) {
-        if lock(&self.opened).remove(path.as_str()).is_some() {
+        let mut opened = lock(&self.opened);
+        let uri = self.file_uri(path);
+        if opened.remove(path.as_str()).is_some() {
+            self.transport
+                .clear_published_diagnostics(&uri, path, &self.root);
             let _ = self.transport.notify(
                 "textDocument/didClose",
-                json!({ "textDocument": { "uri": self.file_uri(path) } }),
+                json!({ "textDocument": { "uri": uri } }),
             );
         }
     }
@@ -1205,27 +1246,80 @@ impl LanguageServer for LspSession {
             json!({ "textDocument": { "uri": uri } }),
         ) {
             Ok(value) => Ok(diagnostics_from_pull(&value, path)),
-            Err(LspError::Protocol(_)) => {
-                let diags = self.push_diagnostics(path, &uri);
-                if diags.is_empty() {
-                    Err(LspError::Protocol(
+            Err(LspError::Protocol(msg)) => {
+                if self.transport.shared.life.load(Ordering::SeqCst) != LIFE_RUNNING {
+                    return Err(LspError::Protocol(msg));
+                }
+                match self.push_diagnostics_opt(path, &uri) {
+                    Some(diags) => Ok(diags),
+                    None => Err(LspError::Protocol(
                         "pull diagnostic unsupported and push diagnostics empty".into(),
-                    ))
-                } else {
-                    Ok(diags)
+                    )),
                 }
             }
             Err(LspError::Timeout(timeout)) => {
                 // Prefer any push diagnostics that arrived while the pull hung,
-                // but keep Timeout visible when the fallback is empty.
-                let diags = self.push_diagnostics(path, &uri);
-                if diags.is_empty() {
-                    Err(LspError::Timeout(timeout))
-                } else {
-                    Ok(diags)
+                // but keep Timeout visible when nothing was published.
+                match self.push_diagnostics_opt(path, &uri) {
+                    Some(diags) => Ok(diags),
+                    None => Err(LspError::Timeout(timeout)),
                 }
             }
             Err(err) => Err(err),
+        }
+    }
+
+    fn wait_push_diagnostics(
+        &self,
+        path: &RelPath,
+        timeout: Duration,
+    ) -> Result<super::diagnostics::PushWait, LspError> {
+        self.ensure_open(path)?;
+        let uri = self.file_uri(path);
+        let current_version = lock(&self.opened).get(path.as_str()).map(|d| d.version);
+        let deadline = Instant::now().checked_add(timeout);
+        let mut diags = lock(&self.transport.shared.diagnostics);
+        loop {
+            if let Some(found) =
+                self.extract_published_from_map(&diags, path, &uri, current_version)
+            {
+                return Ok(super::diagnostics::PushWait::Received(found));
+            }
+            match self.transport.shared.life.load(Ordering::SeqCst) {
+                LIFE_DEAD => return Err(LspError::Crashed),
+                LIFE_SHUTDOWN => {
+                    return Err(LspError::Protocol("language server has shut down".into()));
+                }
+                _ => {}
+            }
+            let remaining = match deadline {
+                Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem,
+                    _ => return Ok(super::diagnostics::PushWait::NeverReceived),
+                },
+                None => timeout,
+            };
+            let (next_guard, wait_res) = self
+                .transport
+                .shared
+                .diag_cv
+                .wait_timeout(diags, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            diags = next_guard;
+            if wait_res.timed_out() {
+                if let Some(found) =
+                    self.extract_published_from_map(&diags, path, &uri, current_version)
+                {
+                    return Ok(super::diagnostics::PushWait::Received(found));
+                }
+                match self.transport.shared.life.load(Ordering::SeqCst) {
+                    LIFE_DEAD => return Err(LspError::Crashed),
+                    LIFE_SHUTDOWN => {
+                        return Err(LspError::Protocol("language server has shut down".into()));
+                    }
+                    _ => return Ok(super::diagnostics::PushWait::NeverReceived),
+                }
+            }
         }
     }
 
@@ -1266,6 +1360,23 @@ impl LanguageServer for LspSession {
                 json!({ "uri": self.file_uri(&change.path), "type": kind })
             })
             .collect();
+        for change in changes {
+            match change.kind {
+                FileChangeKind::Deleted => {
+                    let uri = self.file_uri(&change.path);
+                    self.transport
+                        .clear_published_diagnostics(&uri, &change.path, &self.root);
+                }
+                FileChangeKind::Changed => {
+                    if !lock(&self.opened).contains_key(change.path.as_str()) {
+                        let uri = self.file_uri(&change.path);
+                        self.transport
+                            .clear_published_diagnostics(&uri, &change.path, &self.root);
+                    }
+                }
+                FileChangeKind::Created => {}
+            }
+        }
         for batch in events.chunks(WATCHED_FILES_BATCH) {
             let _ = self.transport.notify(
                 "workspace/didChangeWatchedFiles",
@@ -1304,38 +1415,46 @@ impl LanguageServer for LspSession {
 }
 
 impl LspSession {
-    fn push_diagnostics(&self, path: &RelPath, uri: &str) -> Vec<Diagnostic> {
-        let snap = self.transport.published_diagnostics();
+    fn extract_published_from_map(
+        &self,
+        snap: &HashMap<String, PublishedDiagnostics>,
+        path: &RelPath,
+        uri: &str,
+        current_version: Option<i64>,
+    ) -> Option<Vec<Diagnostic>> {
         // Exact URI first, then any key that names the very same file once
         // decoded (case/percent-encoding differences). Never a suffix match:
         // `lib.rs` must not pick up `mylib.rs`.
-        let key = if snap.contains_key(uri) {
-            Some(uri.to_string())
-        } else {
-            snap.keys()
-                .find(|k| uri_to_rel(k, &self.root).as_ref() == Some(path))
-                .cloned()
-        };
-        let Some(key) = key else {
-            return Vec::new();
-        };
+        let entry = snap.get(uri).or_else(|| {
+            snap.iter()
+                .find(|(k, _)| uri_to_rel(k, &self.root).as_ref() == Some(path))
+                .map(|(_, v)| v)
+        })?;
         // A publish for an older document version describes text we have
         // since replaced.
-        if let (Some(published), Some(current)) = (
-            self.transport.published_diagnostic_version(&key),
-            lock(&self.opened).get(path.as_str()).map(|d| d.version),
-        ) {
+        if let (Some(published), Some(current)) = (entry.version, current_version) {
             if published < current {
-                return Vec::new();
+                return None;
             }
         }
-        let Some(items) = snap.get(&key) else {
-            return Vec::new();
-        };
-        items
-            .iter()
-            .map(|d| diagnostic_from_lsp(path.clone(), d))
-            .collect()
+        Some(
+            entry
+                .diagnostics
+                .iter()
+                .map(|d| diagnostic_from_lsp(path.clone(), d))
+                .collect(),
+        )
+    }
+
+    fn push_diagnostics_opt(&self, path: &RelPath, uri: &str) -> Option<Vec<Diagnostic>> {
+        let current_version = lock(&self.opened).get(path.as_str()).map(|d| d.version);
+        let snap = lock(&self.transport.shared.diagnostics);
+        self.extract_published_from_map(&snap, path, uri, current_version)
+    }
+
+    #[cfg(test)]
+    fn push_diagnostics(&self, path: &RelPath, uri: &str) -> Vec<Diagnostic> {
+        self.push_diagnostics_opt(path, uri).unwrap_or_default()
     }
 }
 
@@ -1829,6 +1948,7 @@ fn write_rpc(shared: &Shared, payload: &Value) -> Result<(), LspError> {
     match tx.try_send(frame) {
         Ok(()) => Ok(()),
         Err(mpsc::TrySendError::Disconnected(_)) => {
+            drop(guard);
             shared.life.store(LIFE_DEAD, Ordering::SeqCst);
             fail_pending(shared);
             Err(LspError::Crashed)
@@ -1853,6 +1973,11 @@ fn fail_pending(shared: &Shared) {
     for tx in waiters {
         let _ = tx.send(Err(LspError::Crashed));
     }
+    // Synchronise with `wait_push_diagnostics` on `shared.diagnostics` so a
+    // waiter checking `LIFE_DEAD` cannot miss this wake-up.
+    let _guard = lock(&shared.diagnostics);
+    drop(_guard);
+    shared.diag_cv.notify_all();
 }
 
 fn child_exited(shared: &Shared) -> bool {
@@ -2121,13 +2246,16 @@ fn handle_notification(shared: &Shared, method: &str, params: Option<&Value>) {
     if method == "textDocument/publishDiagnostics" {
         if let Ok(parsed) = serde_json::from_value::<PublishDiagnosticsLoose>(params.clone()) {
             {
-                let mut versions = lock(&shared.diag_versions);
-                match parsed.version {
-                    Some(v) => versions.insert(parsed.uri.clone(), v),
-                    None => versions.remove(&parsed.uri),
-                };
+                let mut diags = lock(&shared.diagnostics);
+                diags.insert(
+                    parsed.uri,
+                    PublishedDiagnostics {
+                        diagnostics: parsed.diagnostics,
+                        version: parsed.version,
+                    },
+                );
             }
-            lock(&shared.diagnostics).insert(parsed.uri, parsed.diagnostics);
+            shared.diag_cv.notify_all();
         }
     }
     let mut log = lock(&shared.notifications);
@@ -4384,10 +4512,13 @@ while True:
         let other = format!("file://{}/src/mylib.rs", tmp.0.display());
         lock(&session.transport.shared.diagnostics).insert(
             other,
-            vec![lsp_types::Diagnostic {
-                message: "belongs to mylib.rs".into(),
-                ..Default::default()
-            }],
+            PublishedDiagnostics {
+                diagnostics: vec![lsp_types::Diagnostic {
+                    message: "belongs to mylib.rs".into(),
+                    ..Default::default()
+                }],
+                version: None,
+            },
         );
         let path = RelPath::new("lib.rs");
         let uri = session.file_uri(&path);
@@ -4396,10 +4527,13 @@ while True:
         let own = format!("file://{}/lib.rs", tmp.0.display());
         lock(&session.transport.shared.diagnostics).insert(
             own,
-            vec![lsp_types::Diagnostic {
-                message: "mine".into(),
-                ..Default::default()
-            }],
+            PublishedDiagnostics {
+                diagnostics: vec![lsp_types::Diagnostic {
+                    message: "mine".into(),
+                    ..Default::default()
+                }],
+                version: None,
+            },
         );
         let got = session.push_diagnostics(&path, &uri);
         assert_eq!(got.len(), 1);
@@ -4419,14 +4553,19 @@ while True:
         let uri = session.file_uri(&path);
         lock(&session.transport.shared.diagnostics).insert(
             uri.clone(),
-            vec![lsp_types::Diagnostic {
-                message: "old".into(),
-                ..Default::default()
-            }],
+            PublishedDiagnostics {
+                diagnostics: vec![lsp_types::Diagnostic {
+                    message: "old".into(),
+                    ..Default::default()
+                }],
+                version: Some(1),
+            },
         );
-        lock(&session.transport.shared.diag_versions).insert(uri.clone(), 1);
         assert!(session.push_diagnostics(&path, &uri).is_empty());
-        lock(&session.transport.shared.diag_versions).insert(uri.clone(), 2);
+        lock(&session.transport.shared.diagnostics)
+            .get_mut(&uri)
+            .unwrap()
+            .version = Some(2);
         assert_eq!(session.push_diagnostics(&path, &uri).len(), 1);
     }
 
@@ -4480,5 +4619,264 @@ while True:
     #[test]
     fn file_uri_to_path_rejects_non_ascii_relative_path_without_panicking() {
         assert_eq!(file_uri_to_path("项目目录/a.rs"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_server_waits_for_delayed_push_diagnostics_including_clean_empty_list() {
+        use crate::lsp::diagnostics::{query_server, FetchOptions};
+        use crate::types::Confidence;
+
+        let tmp = unique_temp();
+        let clean_file = tmp.0.join("clean.dart");
+        let broken_file = tmp.0.join("broken.dart");
+        fs::write(&clean_file, "void main() {}\n").unwrap();
+        fs::write(&broken_file, "void main() { missing(); }\n").unwrap();
+
+        let script = tmp.0.join("push_lsp.py");
+        fs::write(
+            &script,
+            r#"
+import json, sys, threading, time
+
+def send(obj):
+    data = json.dumps(obj, separators=(",", ":")).encode()
+    sys.stdout.buffer.write(("Content-Length: %d\r\n\r\n" % len(data)).encode("ascii") + data)
+    sys.stdout.buffer.flush()
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        if b":" in line:
+            k, v = line.decode("utf-8", "replace").split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(n)
+    return json.loads(body) if len(body) == n else None
+
+def push_later(uri, diags):
+    time.sleep(0.08)
+    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diags}})
+
+while True:
+    msg = read_msg()
+    if msg is None or msg.get("method") == "exit":
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "textDocument/diagnostic":
+        send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "Method not found"}})
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        uri = msg["params"]["textDocument"]["uri"]
+        diags = []
+        if uri.endswith("broken.dart"):
+            text = msg["params"]["textDocument"].get("text")
+            if text is None:
+                text = msg["params"]["contentChanges"][0]["text"]
+            if "missing" in text:
+                diags = [{
+                    "range": {"start": {"line": 0, "character": 14}, "end": {"line": 0, "character": 21}},
+                    "severity": 1,
+                    "message": "The function 'missing' isn't defined.",
+                }]
+        threading.Thread(target=push_later, args=(uri, diags), daemon=True).start()
+"#,
+        )
+        .unwrap();
+
+        let spec = ServerSpec {
+            language: Language::Dart,
+            command: python3(),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            install_hint: String::new(),
+        };
+        let spawn = StdioSpawn::new(&tmp.0).with_timeout(Duration::from_secs(5));
+        let server = spawn.spawn(&spec, tmp.0.as_path()).unwrap();
+        let opts = FetchOptions {
+            push_timeout: Duration::from_secs(2),
+            ..FetchOptions::default()
+        };
+
+        // 1. Clean file: server rejects pull and pushes `diagnostics: []` after 80ms.
+        let clean = query_server(Some(server.as_ref()), &RelPath::new("clean.dart"), opts);
+        assert_eq!(clean.confidence, Confidence::Exact, "{clean:?}");
+        assert!(clean.value.is_empty());
+
+        // 2. Broken file: server pushes 1 error after 80ms.
+        let broken = query_server(Some(server.as_ref()), &RelPath::new("broken.dart"), opts);
+        assert_eq!(broken.confidence, Confidence::Exact, "{broken:?}");
+        assert_eq!(broken.value.len(), 1);
+        assert!(broken.value[0].message.contains("missing"));
+
+        // 3. Fix broken file on disk: didChange clears stale unversioned push
+        //    and waits for the fresh empty publish.
+        fs::write(&broken_file, "void main() {}\n").unwrap();
+        let fixed = query_server(Some(server.as_ref()), &RelPath::new("broken.dart"), opts);
+        assert_eq!(fixed.confidence, Confidence::Exact, "{fixed:?}");
+        assert!(
+            fixed.value.is_empty(),
+            "stale pre-edit diagnostics must be cleared on didChange: {fixed:?}"
+        );
+
+        server.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_push_diagnostics_wakes_immediately_when_server_crashes() {
+        let tmp = unique_temp();
+        fs::write(tmp.0.join("a.dart"), "void main() {}\n").unwrap();
+        let script = tmp.0.join("crash_lsp.py");
+        fs::write(
+            &script,
+            r#"
+import json, sys, time
+def send(obj):
+    data = json.dumps(obj, separators=(",", ":")).encode()
+    sys.stdout.buffer.write(("Content-Length: %d\r\n\r\n" % len(data)).encode("ascii") + data)
+    sys.stdout.buffer.flush()
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if b":" in line:
+            k, v = line.decode("utf-8", "replace").split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(n)
+    return json.loads(body) if len(body) == n else None
+while True:
+    msg = read_msg()
+    if msg is None: break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "textDocument/didOpen":
+        time.sleep(0.08)
+        sys.exit(1)
+"#,
+        )
+        .unwrap();
+        let spec = ServerSpec {
+            language: Language::Dart,
+            command: python3(),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            install_hint: String::new(),
+        };
+        let spawn = StdioSpawn::new(&tmp.0).with_timeout(Duration::from_secs(5));
+        let server = spawn.spawn(&spec, tmp.0.as_path()).unwrap();
+        let started = Instant::now();
+        let res = server.wait_push_diagnostics(&RelPath::new("a.dart"), Duration::from_secs(5));
+        assert!(matches!(res, Err(LspError::Crashed)), "{res:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "should wake on crash instead of waiting full timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_push_diagnostics_skips_older_version_until_current_version_arrives() {
+        let (session, tmp) = spawn_session(&["--buffers"], Duration::from_secs(10));
+        let path = RelPath::new("ver.dart");
+        fs::write(tmp.0.join("ver.dart"), "void a() {}\n").unwrap();
+        session.ensure_open(&path).unwrap();
+        fs::write(tmp.0.join("ver.dart"), "void b() {}\n").unwrap();
+        session.ensure_open(&path).unwrap();
+        assert_eq!(session.open_version(&path), Some(2));
+
+        let uri = session.file_uri(&path);
+        let shared = Arc::clone(&session.transport.shared);
+        let uri_bg = uri.clone();
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            {
+                lock(&shared.diagnostics).insert(
+                    uri_bg.clone(),
+                    PublishedDiagnostics {
+                        diagnostics: vec![lsp_types::Diagnostic {
+                            message: "stale v1 error".into(),
+                            ..Default::default()
+                        }],
+                        version: Some(1),
+                    },
+                );
+            }
+            shared.diag_cv.notify_all();
+            thread::sleep(Duration::from_millis(50));
+            {
+                lock(&shared.diagnostics).insert(
+                    uri_bg,
+                    PublishedDiagnostics {
+                        diagnostics: Vec::new(),
+                        version: Some(2),
+                    },
+                );
+            }
+            shared.diag_cv.notify_all();
+        });
+
+        let got = session
+            .wait_push_diagnostics(&path, Duration::from_secs(2))
+            .unwrap();
+        bg.join().unwrap();
+        match got {
+            crate::lsp::diagnostics::PushWait::Received(items) => {
+                assert!(
+                    items.is_empty(),
+                    "must wait for v2 empty publish: {items:?}"
+                );
+            }
+            other => panic!("expected Received(empty v2), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn close_if_open_clears_cached_push_diagnostics() {
+        let (session, tmp) = spawn_session(&["--buffers"], Duration::from_secs(10));
+        let path = RelPath::new("closed.dart");
+        fs::write(tmp.0.join("closed.dart"), "void main() {}\n").unwrap();
+        session.ensure_open(&path).unwrap();
+        let uri = session.file_uri(&path);
+        lock(&session.transport.shared.diagnostics).insert(
+            uri.clone(),
+            PublishedDiagnostics {
+                diagnostics: vec![lsp_types::Diagnostic {
+                    message: "old error".into(),
+                    ..Default::default()
+                }],
+                version: None,
+            },
+        );
+        assert!(session.push_diagnostics_opt(&path, &uri).is_some());
+        session.close_if_open(&path);
+        assert!(
+            session.push_diagnostics_opt(&path, &uri).is_none(),
+            "closing a document must clear cached push diagnostics"
+        );
+    }
+
+    #[test]
+    fn wait_push_diagnostics_times_out_when_server_is_silent() {
+        let (session, tmp) = spawn_session(&["--buffers"], Duration::from_secs(10));
+        let path = RelPath::new("silent.dart");
+        fs::write(tmp.0.join("silent.dart"), "void main() {}\n").unwrap();
+        let got = session
+            .wait_push_diagnostics(&path, Duration::from_millis(60))
+            .unwrap();
+        assert!(matches!(
+            got,
+            crate::lsp::diagnostics::PushWait::NeverReceived
+        ));
     }
 }
