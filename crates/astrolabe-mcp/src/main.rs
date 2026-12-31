@@ -19,13 +19,13 @@
 //! tool definitions every session.
 
 use astrolabe_mcp::{
-    allow_non_git_root_from_env, count_root_files, parse_launch, resolve_startup_root,
-    AstrolabeServer, ClientContext, Launch, ResolvedRoot, StartupFailedServer,
-    DEFAULT_MAX_ROOT_FILES, USAGE,
+    allow_non_git_root_from_env, count_root_files, is_cwd_sentinel, parse_launch,
+    resolve_startup_root, AstrolabeServer, ClientContext, Launch, ResolvedRoot,
+    StartupFailedServer, DEFAULT_MAX_ROOT_FILES, USAGE,
 };
 use rmcp::{service::serve_directly, RoleServer};
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// mimalloc instead of the system allocator: a large index build spawns one
 /// rayon arena per core full of parse temporaries, and the system allocator
@@ -248,8 +248,24 @@ fn build_server(
     limit: u64,
     allow_non_git: bool,
 ) -> Result<AstrolabeServer, StartupFailure> {
-    let resolved = resolve_startup_root(requested, limit, allow_non_git)
-        .map_err(|e| StartupFailure::new(format!("{e:#}"), 1))?;
+    let resolved = match resolve_startup_root(requested, limit, allow_non_git) {
+        Ok(resolved) => resolved,
+        Err(error) if is_cwd_sentinel(requested) && !std::io::stdin().is_terminal() => {
+            // Sandboxed or restricted hosts may spawn the MCP server with an
+            // unreadable or missing working directory. Stay alive in unattached
+            // mode so explicit `index_root` calls to readable workspaces still work.
+            let reason = format!("startup working directory is unavailable ({error:#})");
+            tracing::warn!(
+                reason = %reason,
+                "cannot read startup working directory; starting in unattached (on-demand index_root) mode"
+            );
+            return Ok(
+                AstrolabeServer::with_unattached(PathBuf::from("."), reason, context)
+                    .with_explicit_context(explicit_context),
+            );
+        }
+        Err(error) => return Err(StartupFailure::new(format!("{error:#}"), 1)),
+    };
     let server = match resolved {
         ResolvedRoot::Repo(path) => {
             emit_root_telemetry(&path, "repo", limit);
@@ -271,20 +287,24 @@ fn build_server(
             }
             AstrolabeServer::with_multi_project(root, children, context)
         }
-        refuse @ (ResolvedRoot::TooLarge { .. } | ResolvedRoot::NotGit(_)) => {
+        refuse @ (ResolvedRoot::TooLarge { .. }
+        | ResolvedRoot::NotGit(_)
+        | ResolvedRoot::Unreadable { .. }) => {
             let root = match &refuse {
-                ResolvedRoot::TooLarge { root, .. } | ResolvedRoot::NotGit(root) => root.clone(),
+                ResolvedRoot::TooLarge { root, .. }
+                | ResolvedRoot::NotGit(root)
+                | ResolvedRoot::Unreadable { root, .. } => root.clone(),
                 _ => unreachable!(),
             };
             if std::io::stdin().is_terminal() {
                 let refuse_msg = refuse
                     .refuse_guidance()
-                    .expect("TooLarge and NotGit always have guidance");
+                    .expect("TooLarge, NotGit, and Unreadable always have guidance");
                 return Err(StartupFailure::new(refuse_msg, 2));
             }
             let reason = refuse
                 .unattached_reason()
-                .expect("TooLarge and NotGit always have an unattached reason");
+                .expect("TooLarge, NotGit, and Unreadable always have an unattached reason");
             tracing::warn!(
                 root = %root.display(),
                 reason = %reason,

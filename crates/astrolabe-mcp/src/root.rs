@@ -93,6 +93,9 @@ pub enum ResolvedRoot {
     /// git repos (for the cwd: within `limit`). Refused unless
     /// `ASTROLABE_ALLOW_NON_GIT_ROOT` is set.
     NotGit(PathBuf),
+    /// The startup directory cannot be read due to OS permissions (e.g. macOS
+    /// TCC privacy boundary, sandbox, or directory ACL).
+    Unreadable { root: PathBuf, error: String },
 }
 
 /// Walk `start` and its parents: the nearest `.git` wins; without one, the
@@ -165,6 +168,24 @@ pub fn is_cwd_sentinel(path: &Path) -> bool {
     path == Path::new(".") || path == Path::new("./")
 }
 
+/// Check that `path` is readable by the current process (both directory listing
+/// and `.git` marker lookup). Returns `Err(e)` only on `PermissionDenied` so
+/// macOS TCC / `chmod 111` / `chmod 000` directories are surfaced honestly
+/// rather than silently treated as missing or non-git.
+pub fn probe_dir_readable(path: &Path) -> Result<(), std::io::Error> {
+    if let Err(e) = std::fs::read_dir(path) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::metadata(path.join(".git")) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// Classify `cwd` for the index-root guardrail.
 ///
 /// Order (see the module docs): nearest `.git` up, git children down,
@@ -179,6 +200,18 @@ pub fn is_cwd_sentinel(path: &Path) -> bool {
 /// `ASTROLABE_ROOT` or raise `ASTROLABE_MAX_ROOT_FILES` to force it.
 pub fn resolve_root(cwd: &Path, limit: u64) -> ResolvedRoot {
     let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    if let Err(err) = probe_dir_readable(&root) {
+        return ResolvedRoot::Unreadable {
+            root,
+            error: err.to_string(),
+        };
+    }
+    // Never walk 20k files under the OS filesystem root (`/` or `C:\`) just to
+    // discover it is unindexable (macOS GUI hosts launch MCP servers at `/`,
+    // where walking `/` can touch slow mounts or TCC-protected folders).
+    if root.parent().is_none() && !is_project_dir(&root) {
+        return ResolvedRoot::NotGit(root);
+    }
     let adopt = |found: PathBuf| {
         let found = adopt_marked_root(found, &root, limit)?;
         note_serena_project_file(&found);
@@ -270,6 +303,14 @@ fn home_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// True when `path` is the user's home directory (`$HOME` / `%USERPROFILE%`).
+pub fn is_home_dir(path: &Path) -> bool {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    home_dirs()
+        .iter()
+        .any(|home| astrolabe_core::paths::paths_eq_normalized(home, &canon))
+}
+
 /// Where a path stands under the git-first rule (module docs, steps 1–4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Standing {
@@ -312,6 +353,16 @@ pub fn is_indexable_root(path: &Path) -> bool {
     indexable_root(path, &home_dirs())
 }
 
+/// Find the enclosing indexable project root for `path`, respecting the
+/// git-first rule while ignoring `$HOME` markers (so a dotfiles `~/.git` does
+/// not hide a nested `.astrolabe/project.yml` or `.serena/project.yml`).
+pub fn find_indexable_project_root(path: &Path) -> Option<PathBuf> {
+    match standing(path, &home_dirs()) {
+        Standing::Git(found) | Standing::ProjectFile(found) => Some(found),
+        Standing::GitParent(_) | Standing::Unmarked => None,
+    }
+}
+
 fn indexable_root(path: &Path, homes: &[PathBuf]) -> bool {
     matches!(
         standing(path, homes),
@@ -326,6 +377,12 @@ fn indexable_root(path: &Path, homes: &[PathBuf]) -> bool {
 /// [`resolve_root`] serves them, and a directory without any is `NotGit`.
 pub fn resolve_explicit_root(path: &Path) -> ResolvedRoot {
     let root = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Err(err) = probe_dir_readable(&root) {
+        return ResolvedRoot::Unreadable {
+            root,
+            error: err.to_string(),
+        };
+    }
     match standing(&root, &home_dirs()) {
         Standing::Git(_) => served_as_given(root),
         Standing::ProjectFile(found) => {
@@ -359,6 +416,19 @@ pub fn resolve_startup_root(
     if is_cwd_sentinel(requested) {
         let cwd = std::env::current_dir().context("cannot read current directory")?;
         return Ok(startup_from_cwd(&cwd, limit, allow_non_git));
+    }
+    let start = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(requested)
+    };
+    if let Err(err) = std::fs::metadata(&start) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return Ok(ResolvedRoot::Unreadable {
+                root: start,
+                error: err.to_string(),
+            });
+        }
     }
     let path = resolve_index_root(requested)?;
     Ok(startup_from_explicit(path, allow_non_git))
@@ -454,12 +524,18 @@ impl ResolvedRoot {
                     files.to_string()
                 }
             )),
+            Self::Unreadable { root, error } => Some(format!(
+                "Astrolabe cannot read {} (permission denied: {error}).\n\
+                 Grant filesystem read access or start from a readable repository directory",
+                root.display()
+            )),
             Self::Repo(_) | Self::Single(_) => None,
         }
     }
 
     /// Concise MCP-appropriate reason when the server enters unattached
-    /// (on-demand) mode (`TooLarge` / `NotGit`), without terminal `cd` phrasing.
+    /// (on-demand) mode (`TooLarge` / `NotGit` / `Unreadable`), without
+    /// terminal `cd` phrasing.
     pub fn unattached_reason(&self) -> Option<String> {
         match self {
             Self::TooLarge { root, files, limit } => Some(format!(
@@ -473,6 +549,10 @@ impl ResolvedRoot {
             )),
             Self::NotGit(root) => Some(format!(
                 "startup directory {} is not inside a git repository or .astrolabe/project.yml project",
+                astrolabe_core::paths::display_path(root)
+            )),
+            Self::Unreadable { root, error } => Some(format!(
+                "startup directory {} is not readable (permission denied: {error})",
                 astrolabe_core::paths::display_path(root)
             )),
             Self::Repo(_) | Self::Single(_) | Self::MultiProject { .. } => None,
@@ -549,8 +629,13 @@ pub fn resolve_index_root(requested: &Path) -> anyhow::Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(requested)
     };
-    if !start.is_dir() {
-        anyhow::bail!("not a directory: {}", requested.display());
+    match std::fs::metadata(&start) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => anyhow::bail!("not a directory: {}", requested.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            anyhow::bail!("permission denied reading {}: {err}", start.display());
+        }
+        Err(_) => anyhow::bail!("not a directory: {}", requested.display()),
     }
 
     if is_cwd_sentinel(requested) {
@@ -571,20 +656,70 @@ pub fn resolve_index_root(requested: &Path) -> anyhow::Result<PathBuf> {
     Ok(start.canonicalize().unwrap_or(start))
 }
 
+/// Expand a leading `~` or `~/` (or `~\` on Windows) using `HOME` /
+/// `USERPROFILE`. Returns the input unchanged when it does not start with `~`
+/// or no home environment variable is set.
+pub fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let rest = if trimmed == "~" {
+        Some("")
+    } else if let Some(r) = trimmed.strip_prefix("~/") {
+        Some(r)
+    } else {
+        trimmed.strip_prefix("~\\")
+    };
+    if let Some(rest) = rest {
+        let rest = rest.trim_start_matches(['/', '\\']);
+        let drive_like = rest.as_bytes().get(1) == Some(&b':')
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+        if !drive_like {
+            if let Some(home) = ["HOME", "USERPROFILE"]
+                .iter()
+                .find_map(std::env::var_os)
+                .filter(|h| !h.is_empty())
+            {
+                let base = PathBuf::from(home);
+                return if rest.is_empty() {
+                    base
+                } else {
+                    base.join(rest)
+                };
+            }
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Clear, non-misleading error when Astrolabe lacks OS read permission for a
+/// requested path (`index_root` or `path`/`path_filter`).
+pub fn permission_denied_path_message(label: &str, path: &Path, err: &std::io::Error) -> String {
+    format!(
+        "{label} `{}` cannot be read (permission denied: {err}). \
+         Astrolabe's MCP process lacks filesystem read access to this directory \
+         (e.g. macOS privacy/TCC, sandbox, or directory permissions). \
+         Grant access or switch to a readable workspace; do not retry the same path.",
+        path.display()
+    )
+}
+
+/// Clear, non-misleading error when Astrolabe lacks OS read permission for an
+/// `index_root` (macOS TCC, sandbox, or directory ACL).
+pub fn permission_denied_index_root_message(path: &Path, err: &std::io::Error) -> String {
+    permission_denied_path_message("index_root", path, err)
+}
+
 /// Resolve a per-call MCP `index_root` argument.
 ///
-/// Absolute paths are used as-is; relative paths join the process cwd at call
-/// time. The result is canonicalized and must be an existing directory. Unlike
-/// startup [`resolve_index_root`], this never walks up to `.git` or a project
-/// file and never applies MultiProject / TooLarge refuses; the server refuses
-/// a result that is not indexable ([`is_indexable_root`],
-/// [`non_git_index_root_message`]).
+/// Supports `~/` expansion; absolute paths are used as-is; relative paths join
+/// the process cwd at call time. The result is canonicalized, must be an
+/// existing readable directory (permission errors are reported honestly instead
+/// of falling through to a misleading "not inside a git repository" error).
 pub fn resolve_call_index_root(raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("index_root is empty".to_string());
     }
-    let requested = PathBuf::from(raw);
+    let requested = expand_tilde_path(raw);
     let start = if requested.is_absolute() {
         requested
     } else {
@@ -593,16 +728,26 @@ pub fn resolve_call_index_root(raw: &str) -> Result<PathBuf, String> {
         cwd.join(requested)
     };
     let canon = std::fs::canonicalize(&start).map_err(|e| {
-        format!(
-            "index_root `{}` is not an existing path ({e})",
-            start.display()
-        )
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            permission_denied_index_root_message(&start, &e)
+        } else {
+            format!(
+                "index_root `{}` is not an existing path ({e})",
+                start.display()
+            )
+        }
     })?;
     if !canon.is_dir() {
         return Err(format!(
             "index_root `{}` is not a directory",
             canon.display()
         ));
+    }
+    // Probe read access up front: `Path::exists()` and `child_git_repos()`
+    // swallow `PermissionDenied` (e.g. macOS TCC on ~/Desktop or chmod 111),
+    // which would otherwise report a misleading "not inside a git repository".
+    if let Err(e) = probe_dir_readable(&canon) {
+        return Err(permission_denied_index_root_message(&canon, &e));
     }
     Ok(canon)
 }
@@ -1586,5 +1731,148 @@ mod tests {
         let found = PathBuf::from(r"\\?\C:\repo");
         let cwd = Path::new("c:/repo/");
         assert_eq!(adopt_marked_root(found.clone(), cwd, 0), Some(found));
+    }
+
+    #[test]
+    fn expand_tilde_path_expands_home_and_keeps_others() {
+        assert_eq!(expand_tilde_path("/tmp/demo"), PathBuf::from("/tmp/demo"));
+        assert_eq!(
+            expand_tilde_path("relative/dir"),
+            PathBuf::from("relative/dir")
+        );
+        assert_eq!(expand_tilde_path("~other/dir"), PathBuf::from("~other/dir"));
+        if let Some(home) = ["HOME", "USERPROFILE"]
+            .iter()
+            .find_map(std::env::var_os)
+            .filter(|h| !h.is_empty())
+        {
+            let home_pb = PathBuf::from(home);
+            assert_eq!(expand_tilde_path("~"), home_pb);
+            assert_eq!(
+                expand_tilde_path("~/project/repo"),
+                home_pb.join("project/repo")
+            );
+            // Leading double slash must stay under $HOME, never replace it.
+            assert_eq!(
+                expand_tilde_path("~//etc/passwd"),
+                home_pb.join("etc/passwd")
+            );
+        }
+        // Drive-letter tails must not discard $HOME via Path::join on Windows.
+        assert_eq!(
+            expand_tilde_path("~/C:/Windows"),
+            PathBuf::from("~/C:/Windows")
+        );
+    }
+
+    #[test]
+    fn unreadable_root_messages_are_clear() {
+        let r = ResolvedRoot::Unreadable {
+            root: PathBuf::from("/private/locked"),
+            error: "Operation not permitted".to_string(),
+        };
+        let refuse = r.refuse_guidance().expect("refuse guidance");
+        assert!(refuse.contains("/private/locked"), "{refuse}");
+        assert!(refuse.contains("permission denied"), "{refuse}");
+
+        let reason = r.unattached_reason().expect("unattached reason");
+        assert!(reason.contains("/private/locked"), "{reason}");
+        assert!(reason.contains("not readable"), "{reason}");
+        assert!(!reason.contains("cd into"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_root_filesystem_root_fast_paths_without_walking() {
+        assert_eq!(
+            resolve_root(Path::new("/"), DEFAULT_MAX_ROOT_FILES),
+            ResolvedRoot::NotGit(PathBuf::from("/"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_roots_report_unreadable_not_missing_or_non_git() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let root = unique_temp_dir();
+        let locked_exec = root.join("exec_only");
+        let locked_zero = root.join("zero_perm");
+        git_marker(&locked_exec);
+        git_marker(&locked_zero);
+
+        std::fs::set_permissions(&locked_exec, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let _g1 = RestoreMode(locked_exec.clone(), 0o755);
+        std::fs::set_permissions(&locked_zero, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _g2 = RestoreMode(locked_zero.clone(), 0o755);
+
+        // Running as root bypasses chmod permission checks; skip assertions then.
+        if std::fs::read_dir(&locked_exec).is_ok() {
+            drop(_g1);
+            drop(_g2);
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        match resolve_root(&locked_exec, DEFAULT_MAX_ROOT_FILES) {
+            ResolvedRoot::Unreadable { root: got, .. } => {
+                assert_eq!(got, locked_exec.canonicalize().unwrap());
+            }
+            other => panic!("expected Unreadable for chmod 111 dir, got {other:?}"),
+        }
+
+        // Explicit startup paths (`astrolabe /locked/dir` / `ASTROLABE_ROOT`)
+        // must also report `Unreadable`, not `NotGit` or "not a directory".
+        match resolve_explicit_root(&locked_exec) {
+            ResolvedRoot::Unreadable { root: got, .. } => {
+                assert_eq!(got, locked_exec.canonicalize().unwrap());
+            }
+            other => panic!("expected Unreadable from resolve_explicit_root(111), got {other:?}"),
+        }
+        match resolve_startup_root(&locked_exec, DEFAULT_MAX_ROOT_FILES, false).unwrap() {
+            ResolvedRoot::Unreadable { root: got, .. } => {
+                assert_eq!(got, locked_exec.canonicalize().unwrap());
+            }
+            other => panic!("expected Unreadable from resolve_startup_root(111), got {other:?}"),
+        }
+        match resolve_startup_root(&locked_zero, DEFAULT_MAX_ROOT_FILES, false).unwrap() {
+            ResolvedRoot::Unreadable { root: got, .. } => {
+                assert_eq!(got, locked_zero.canonicalize().unwrap());
+            }
+            other => panic!("expected Unreadable from resolve_startup_root(000), got {other:?}"),
+        }
+
+        let err_exec = resolve_call_index_root(locked_exec.to_str().unwrap())
+            .expect_err("chmod 111 dir must fail with permission denied");
+        assert!(
+            err_exec.contains("permission denied"),
+            "expected permission denied for chmod 111 dir: {err_exec}"
+        );
+        assert!(
+            !err_exec.contains("not inside a git repository"),
+            "must not misreport permission denied as non-git: {err_exec}"
+        );
+
+        let err_zero = resolve_call_index_root(locked_zero.to_str().unwrap())
+            .expect_err("chmod 000 dir must fail with permission denied");
+        assert!(
+            err_zero.contains("permission denied"),
+            "expected permission denied for chmod 000 dir: {err_zero}"
+        );
+        assert!(
+            !err_zero.contains("not an existing path"),
+            "must not misreport permission denied as missing: {err_zero}"
+        );
+
+        drop(_g1);
+        drop(_g2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

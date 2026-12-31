@@ -1960,6 +1960,47 @@ fn freshness_is_clean(
     seeded && !distrusted && suspects_empty && watermark_age <= fresh_window
 }
 
+/// Return a session's ready index only when the session is completely clean
+/// (not closed, no rebuild in flight, no pending watcher events, no unapplied
+/// apply-health items, and freshness watermark clean if enabled).
+pub(crate) fn snapshot_ready_if_clean(
+    session: &Arc<RootSession>,
+) -> Option<Arc<crate::index::RepoIndex>> {
+    if session.closed.load(Ordering::SeqCst) || session.rebuild_inflight.load(Ordering::SeqCst) {
+        return None;
+    }
+    let index = session.snapshot_ready()?;
+    if !session.pending.lock_or_recover().is_empty() {
+        return None;
+    }
+    let health_clean = {
+        let health = session.apply_health.lock_or_recover();
+        health.unapplied.is_empty() && health.in_rebuild.is_empty()
+    };
+    if !health_clean {
+        return None;
+    }
+    let freshness_log = session.freshness.lock_or_recover().clone();
+    if let Some(log) = freshness_log {
+        let seeded = log.is_seeded();
+        if !seeded {
+            return None;
+        }
+        let snap = log.snapshot();
+        let fresh_window = fresh_window_for(&session.knobs, log.poll_cycle());
+        if !freshness_is_clean(
+            seeded,
+            snap.distrusted,
+            snap.suspects.is_empty(),
+            snap.watermark.elapsed(),
+            fresh_window,
+        ) {
+            return None;
+        }
+    }
+    Some(index)
+}
+
 /// Read-only snapshot of resident child sessions that are Ready and clean
 /// (no unapplied updates, no pending/in-flight rebuild, and a fresh seeded
 /// watcher if enabled). Never activates, touches LRU residency, wakes
@@ -1975,42 +2016,9 @@ pub(crate) fn snapshot_ready_children(
     };
     let mut ready = Vec::with_capacity(entries.len());
     for (root, session) in entries {
-        if session.closed.load(Ordering::SeqCst) || session.rebuild_inflight.load(Ordering::SeqCst)
-        {
-            continue;
+        if let Some(index) = snapshot_ready_if_clean(&session) {
+            ready.push((root, session, index));
         }
-        let Some(index) = session.snapshot_ready() else {
-            continue;
-        };
-        if !session.pending.lock_or_recover().is_empty() {
-            continue;
-        }
-        let health_clean = {
-            let health = session.apply_health.lock_or_recover();
-            health.unapplied.is_empty() && health.in_rebuild.is_empty()
-        };
-        if !health_clean {
-            continue;
-        }
-        let freshness_log = session.freshness.lock_or_recover().clone();
-        if let Some(log) = freshness_log {
-            let seeded = log.is_seeded();
-            if !seeded {
-                continue;
-            }
-            let snap = log.snapshot();
-            let fresh_window = fresh_window_for(&session.knobs, log.poll_cycle());
-            if !freshness_is_clean(
-                seeded,
-                snap.distrusted,
-                snap.suspects.is_empty(),
-                snap.watermark.elapsed(),
-                fresh_window,
-            ) {
-                continue;
-            }
-        }
-        ready.push((root, session, index));
     }
     ready
 }
