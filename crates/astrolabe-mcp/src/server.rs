@@ -46,7 +46,11 @@ use crate::{
     index::RepoIndex,
     knobs::McpKnobs,
     openai_schema::sanitize_for_openai_tools,
-    root::{is_indexable_root, non_git_index_root_message, resolve_call_index_root},
+    root::{
+        child_git_repos, expand_tilde_path, find_indexable_project_root, is_home_dir,
+        is_indexable_root, non_git_index_root_message, permission_denied_path_message,
+        probe_dir_readable, resolve_call_index_root,
+    },
     session::{
         self, activate_absolute_root, append_stale_note, repair_stale_indexed_paths, run_barrier,
         start_idle_ticker, start_root_indexing, teardown_all, BarrierEffect, DispatchState,
@@ -2812,7 +2816,8 @@ impl AstrolabeServer {
         let suffix = if reason.ends_with('.') { "" } else { "." };
         Some(format!(
             "Astrolabe is running in unattached (on-demand) mode: {reason}{suffix}\n\
-             Pass `index_root` (absolute path to a git repository or directory with .astrolabe/project.yml) to run this tool.\n\
+             Pass `index_root` (absolute path to a git repository, multi-repo workspace directory, or directory with .astrolabe/project.yml) to run this tool.\n\
+             If this session has no local workspace or filesystem access, do not retry Astrolabe.\n\
              confidence: unknown",
         ))
     }
@@ -2859,6 +2864,24 @@ impl AstrolabeServer {
     /// subdirectory argument does not kick off a second cold build. An
     /// override that no active session covers must be indexable;
     /// otherwise it is refused before any session exists for it.
+    fn effective_override_raw<'a>(
+        &self,
+        index_root: Option<&'a str>,
+        root: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let mut override_raw = index_root.map(str::trim).filter(|s| !s.is_empty());
+        // In single-repo / unattached mode, callers occasionally pass an
+        // absolute path (or `~/...`) in `root` instead of `index_root`.
+        if override_raw.is_none() && self.dispatch.is_none() {
+            if let Some(root_raw) = root.map(str::trim).filter(|s| !s.is_empty()) {
+                if looks_like_absolute_or_tilde(root_raw) {
+                    override_raw = Some(root_raw);
+                }
+            }
+        }
+        override_raw
+    }
+
     fn resolve_call_root(
         &self,
         index_root: Option<&str>,
@@ -2866,16 +2889,35 @@ impl AstrolabeServer {
         path: Option<&str>,
         text: Option<&str>,
     ) -> Result<RouteOutcome, CallToolResult> {
-        let override_raw = index_root.map(str::trim).filter(|s| !s.is_empty());
+        self.resolve_call_root_with_pre_resolved(index_root, root, path, text, None)
+    }
+
+    fn resolve_call_root_with_pre_resolved(
+        &self,
+        index_root: Option<&str>,
+        root: Option<&str>,
+        path: Option<&str>,
+        text: Option<&str>,
+        pre_resolved: Option<PathBuf>,
+    ) -> Result<RouteOutcome, CallToolResult> {
+        let override_raw = self.effective_override_raw(index_root, root);
         if let Some(raw) = override_raw {
-            let resolved = match resolve_call_index_root(raw) {
-                Ok(p) => p,
-                Err(msg) => {
-                    return Err(self.finish_error(format!(
-                        "{msg}
-confidence: unknown"
-                    )));
+            // If the caller accidentally passed a file path as `index_root`
+            // (with no separate `path`), infer its project root and fold the
+            // file into `path` when readable and inside a project.
+            if pre_resolved.is_none() && path.map(str::trim).is_none_or(str::is_empty) {
+                if let Some(outcome) = self.try_route_file_index_root(raw)? {
+                    return Ok(outcome);
                 }
+            }
+            let resolved = match pre_resolved {
+                Some(p) => p,
+                None => match resolve_call_index_root(raw) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return Err(self.finish_error(format!("{msg}\nconfidence: unknown")));
+                    }
+                },
             };
             if let Some((session, rel_under)) = self.find_covering_session(&resolved) {
                 let caller_path = match path_relative_to_index_root(&resolved, path) {
@@ -2898,10 +2940,14 @@ confidence: unknown"
                     hint: session.root.to_string_lossy().into_owned(),
                     path: keep_path,
                     note,
+                    requested_root: Some(raw.to_string()),
                 });
             }
-            if let Some(refused) = self.refuse_non_git_root(&resolved) {
-                return Err(refused);
+            if !self.primary.knobs.allow_non_git_root && !is_indexable_root(&resolved) {
+                if let Some(outcome) = self.try_route_child_git_parent(&resolved, path, text)? {
+                    return Ok(outcome);
+                }
+                return Err(self.finish_error(non_git_index_root_message(&resolved)));
             }
             let keep_path = match path_relative_to_index_root(&resolved, path) {
                 Ok(path) => path,
@@ -2912,9 +2958,274 @@ confidence: unknown"
                 hint: session.root.to_string_lossy().into_owned(),
                 path: keep_path,
                 note: None,
+                requested_root: Some(raw.to_string()),
             });
         }
+        // In unattached mode, if `index_root` was omitted but the caller gave an
+        // explicit absolute (or `~/...`) path/path_filter, infer the enclosing
+        // project root deterministically without ever guessing across sessions.
+        if self.unattached_reason.is_some() {
+            if let Some(raw_path) = path
+                .map(str::trim)
+                .filter(|p| looks_like_absolute_or_tilde(p))
+            {
+                if let Some(outcome) =
+                    self.try_infer_root_from_abs_path(raw_path, "path/path_filter")?
+                {
+                    return Ok(outcome);
+                }
+            }
+        }
         self.resolve_route(root, path, text)
+    }
+
+    /// When a caller passes a regular file path as `index_root` (with no
+    /// separate `path`), resolve its enclosing project root and fold the file
+    /// into `path`. Non-file paths return `Ok(None)` so normal directory
+    /// handling runs.
+    fn try_route_file_index_root(&self, raw: &str) -> Result<Option<RouteOutcome>, CallToolResult> {
+        let requested = expand_tilde_path(raw);
+        if !requested.is_absolute() {
+            return Ok(None);
+        }
+        let Ok(canon) = std::fs::canonicalize(&requested) else {
+            return Ok(None);
+        };
+        if !canon.is_file() {
+            return Ok(None);
+        }
+        self.try_infer_root_from_abs_path(&canon.to_string_lossy(), "index_root")
+    }
+
+    /// Infer an `index_root` from an explicit absolute (or `~/...`) `path` /
+    /// `path_filter` argument in unattached mode.
+    fn try_infer_root_from_abs_path(
+        &self,
+        raw_path: &str,
+        label: &str,
+    ) -> Result<Option<RouteOutcome>, CallToolResult> {
+        let expanded = expand_tilde_path(raw_path);
+        if !expanded.is_absolute() {
+            return Ok(None);
+        }
+        // Walk up to the nearest existing component so both exact files and
+        // prefix path_filters (e.g. `/repo/src/mod`) resolve cleanly while
+        // still surfacing `PermissionDenied` honestly.
+        let mut probe = expanded.as_path();
+        let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+        let existing_canon = loop {
+            match std::fs::canonicalize(probe) {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(self.finish_error(format!(
+                        "{}\nconfidence: unknown",
+                        permission_denied_path_message(label, probe, &e)
+                    )));
+                }
+                Err(_) => {
+                    let Some(name) = probe.file_name() else {
+                        return Ok(None);
+                    };
+                    let Some(parent) = probe.parent() else {
+                        return Ok(None);
+                    };
+                    tail_parts.push(name.to_os_string());
+                    probe = parent;
+                }
+            }
+        };
+        let search_dir = if existing_canon.is_dir() {
+            existing_canon.clone()
+        } else {
+            match existing_canon.parent() {
+                Some(p) => p.to_path_buf(),
+                None => return Ok(None),
+            }
+        };
+        let full_canon = tail_parts
+            .into_iter()
+            .rev()
+            .fold(existing_canon, |acc, part| acc.join(part));
+
+        let inferred_root = if let Some((session, _)) = self.find_covering_session(&search_dir) {
+            session.root.clone()
+        } else if let Some(found) = find_indexable_project_root(&search_dir) {
+            found
+        } else {
+            if let Err(e) = probe_dir_readable(&search_dir) {
+                return Err(self.finish_error(format!(
+                    "{}\nconfidence: unknown",
+                    permission_denied_path_message(label, &search_dir, &e)
+                )));
+            }
+            return Ok(None);
+        };
+        let verified_root = match resolve_call_index_root(&inferred_root.to_string_lossy()) {
+            Ok(p) => p,
+            Err(msg) => {
+                return Err(self.finish_error(format!("{msg}\nconfidence: unknown")));
+            }
+        };
+        let rel = astrolabe_core::paths::strip_prefix_normalized(&verified_root, &full_canon)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty());
+        let session = self.ensure_index_root_session(&verified_root)?;
+        let note = Some(format!(
+            "note: inferred index_root={} from absolute path.",
+            astrolabe_core::paths::display_path(&session.root)
+        ));
+        Ok(Some(RouteOutcome {
+            hint: session.root.to_string_lossy().into_owned(),
+            path: rel,
+            note,
+            requested_root: None,
+        }))
+    }
+
+    /// When a per-call `index_root` points to a non-git parent workspace holding
+    /// direct child git repositories (e.g. `/Users/.../newapi`), route directly
+    /// to a single unambiguous child when `path`/`path_filter` or `text`
+    /// narrows to it instead of failing:
+    /// 1. `path`/`path_filter` prefixed with `<child_name>` (or absolute/symlink
+    ///    path under a child) → strip prefix and route to that child.
+    /// 2. Relative `path`/`path_filter` uniquely existing under exactly 1 child
+    ///    on disk (exact match or last-segment prefix such as `model/log` ->
+    ///    `model/log.go`) → route to that child.
+    /// 3. `text` (`task_description`) uniquely naming 1 child → route to that
+    ///    child.
+    ///
+    /// Never auto-routes from `/` or `$HOME`, refuses un-narrowed calls so
+    /// non-git parent directories are never silently redirected without intent,
+    /// and validates the resulting path against the chosen child repo to block
+    /// `..` traversal or outside-root paths.
+    fn try_route_child_git_parent(
+        &self,
+        parent: &Path,
+        path: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<Option<RouteOutcome>, CallToolResult> {
+        if parent.parent().is_none() || is_home_dir(parent) {
+            return Ok(None);
+        }
+        let children = child_git_repos(parent);
+        if children.is_empty() {
+            return Ok(None);
+        }
+        let narrowed = self.narrow_multi_child_parent(parent, &children, path, text);
+        let Some((child, raw_keep_path, reason)) = narrowed else {
+            return Ok(None);
+        };
+        let verified = match resolve_call_index_root(&child.to_string_lossy()) {
+            Ok(p) => p,
+            Err(msg) => return Err(self.finish_error(format!("{msg}\nconfidence: unknown"))),
+        };
+        // Validate & normalize the routed path against the target child repo
+        // so `alpha/../../outside` or task-routed `/etc/passwd` cannot escape.
+        let keep_path = match path_relative_to_index_root(&verified, raw_keep_path.as_deref()) {
+            Ok(p) => p,
+            Err(msg) => return Err(self.finish_error(msg)),
+        };
+        let session = self.ensure_index_root_session(&verified)?;
+        let note = Some(format!(
+            "note: routed index_root={} to child git repository {} ({reason}).",
+            astrolabe_core::paths::display_path(parent),
+            astrolabe_core::paths::display_path(&session.root)
+        ));
+        Ok(Some(RouteOutcome {
+            hint: session.root.to_string_lossy().into_owned(),
+            path: keep_path,
+            note,
+            requested_root: None,
+        }))
+    }
+
+    /// Narrow a multi-repo parent's `children` to a single unambiguous child
+    /// from `path`/`path_filter` or `text`, if possible.
+    fn narrow_multi_child_parent<'a>(
+        &self,
+        parent: &Path,
+        children: &'a [PathBuf],
+        path: Option<&str>,
+        text: Option<&str>,
+    ) -> Option<(&'a PathBuf, Option<String>, &'static str)> {
+        if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((child, rest)) = match_child_prefix(parent, children, p, false) {
+                return Some((child, rest, "matched child path prefix"));
+            }
+            if let Some(child) = unique_child_containing_path(children, p) {
+                return Some((
+                    child,
+                    Some(p.to_string()),
+                    "unique match for path/path_filter",
+                ));
+            }
+        }
+        if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+            let disp = crate::roots::RootDispatcher::new(
+                children.to_vec(),
+                crate::roots::DispatcherConfig::default(),
+            );
+            if let Some(matched) = disp.route(t) {
+                let child = children
+                    .iter()
+                    .find(|c| astrolabe_core::paths::paths_eq_normalized(c, matched))?;
+                let keep_path = path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                return Some((child, keep_path, "matched child name in task description"));
+            }
+        }
+        None
+    }
+
+    /// Collect clean ready snapshots matching `children` from any active
+    /// dispatcher (`self.dispatch`, `self.dynamic_roots`) or `self.primary`,
+    /// without activating new sessions or writing `.astrolabe/`.
+    fn snapshot_ready_for_children(
+        &self,
+        children: &[PathBuf],
+    ) -> Vec<(PathBuf, Arc<RootSession>, Arc<RepoIndex>)> {
+        let mut out = Vec::new();
+        let mut collect_from = |dispatch: &DispatchState| {
+            for entry in session::snapshot_ready_children(dispatch) {
+                if children
+                    .iter()
+                    .any(|c| astrolabe_core::paths::paths_eq_normalized(c, &entry.0))
+                    && !out
+                        .iter()
+                        .any(|(r, _, _): &(PathBuf, Arc<RootSession>, Arc<RepoIndex>)| {
+                            astrolabe_core::paths::paths_eq_normalized(r, &entry.0)
+                        })
+                {
+                    out.push(entry);
+                }
+            }
+        };
+        if let Some(dispatch) = &self.dispatch {
+            collect_from(dispatch);
+        }
+        let dynamic = self
+            .dynamic_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(dispatch) = dynamic.as_deref() {
+            collect_from(dispatch);
+        }
+        if !self.primary.is_dormant()
+            && children
+                .iter()
+                .any(|c| astrolabe_core::paths::paths_eq_normalized(c, &self.primary.root))
+            && !out
+                .iter()
+                .any(|(r, _, _)| astrolabe_core::paths::paths_eq_normalized(r, &self.primary.root))
+        {
+            if let Some(index) = session::snapshot_ready_if_clean(&self.primary) {
+                out.push((self.primary.root.clone(), Arc::clone(&self.primary), index));
+            }
+        }
+        out
     }
 
     /// Longest active session root that equals or contains `resolved`.
@@ -2966,19 +3277,19 @@ confidence: unknown"
     /// Refusal for a per-call `index_root` that is not indexable
     /// ([`is_indexable_root`]), unless `ASTROLABE_ALLOW_NON_GIT_ROOT` is set.
     /// Checked before any session is created for it.
-    fn refuse_non_git_root(&self, resolved: &Path) -> Option<CallToolResult> {
-        if self.primary.knobs.allow_non_git_root || is_indexable_root(resolved) {
-            return None;
-        }
-        Some(self.finish_error(non_git_index_root_message(resolved)))
-    }
-
     fn is_shutting_down(&self) -> bool {
         self.primary.is_closed() || self.ticker_stop.load(Ordering::SeqCst)
     }
 
     fn shutting_down_error(&self) -> CallToolResult {
         self.finish_error("Astrolabe server is shutting down.\nconfidence: unknown".into())
+    }
+
+    fn refuse_non_git_root(&self, resolved: &Path) -> Option<CallToolResult> {
+        if self.primary.knobs.allow_non_git_root || is_indexable_root(resolved) {
+            return None;
+        }
+        Some(self.finish_error(non_git_index_root_message(resolved)))
     }
 
     /// Open or reuse a [`RootSession`] for an absolute index root.
@@ -3127,6 +3438,7 @@ confidence: unknown"
                 hint: String::new(),
                 path: keep_path,
                 note: None,
+                requested_root: None,
             });
         };
         // The workspace parent (or ".") is not a sub-repo: treat it as "root
@@ -3172,6 +3484,7 @@ confidence: unknown"
                 hint: child.to_string_lossy().into_owned(),
                 path: path.filter(|p| !p.is_empty()),
                 note,
+                requested_root: None,
             }),
             None => Err(self.finish(text_error(session::unroutable_message(&dispatch.children)))),
         }
@@ -4314,19 +4627,192 @@ fn tool_timeout_from_env() -> Option<std::time::Duration> {
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
-/// Clarify `index_root` in `tools/list` when running in unattached mode.
+/// Clarify `index_root` in `tools/list` when running in unattached mode, and
+/// mark it required in JSON Schema so LLM clients/subagents do not omit it on
+/// their first turn.
 fn apply_unattached_tool_metadata(schema: &mut Value) {
+    let mut has_index_root = false;
     if let Some(Value::Object(props)) = schema.get_mut("properties") {
         if let Some(Value::Object(index_root_prop)) = props.get_mut("index_root") {
+            has_index_root = true;
             index_root_prop.insert(
                 "description".to_string(),
                 Value::String(
-                    "Required in unattached mode: absolute path to a git repository (or directory with .astrolabe/project.yml) to index for this call."
+                    "Required in unattached mode: absolute path to a git repository, multi-repo workspace directory, or directory with .astrolabe/project.yml (skip Astrolabe if this session has no local workspace or filesystem access)."
                         .to_string(),
                 ),
             );
         }
     }
+    if has_index_root {
+        if let Some(obj) = schema.as_object_mut() {
+            let required = obj
+                .entry("required".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = required.as_array_mut() {
+                if !arr.iter().any(|v| v.as_str() == Some("index_root")) {
+                    arr.push(Value::String("index_root".to_string()));
+                }
+            }
+        }
+    }
+}
+
+fn looks_like_tilde(raw: &str) -> bool {
+    let s = raw.trim();
+    s == "~" || s.starts_with("~/") || s.starts_with("~\\")
+}
+
+fn looks_like_abs_str(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let slashed = s.replace('\\', "/");
+    slashed.starts_with('/')
+        || (slashed.as_bytes().get(1) == Some(&b':')
+            && slashed
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic))
+}
+
+fn looks_like_absolute_or_tilde(raw: &str) -> bool {
+    looks_like_tilde(raw) || looks_like_abs_str(raw)
+}
+
+/// Match `raw` against a child repo prefix under `parent`:
+/// - `RootDispatcher::route_path` (child name prefix or absolute path inside a child)
+/// - symlinked child directories under `parent` (e.g. `link_a/src` where `parent/link_a`
+///   canonicalizes to one of `children`).
+///
+/// When `require_sep_for_rel` is true (used by `search_code`), bare single-segment
+/// relative filters like `"model"` do not count as explicit child prefixes so they
+/// still search across sibling repositories.
+fn match_child_prefix<'a>(
+    parent: &Path,
+    children: &'a [PathBuf],
+    raw: &str,
+    require_sep_for_rel: bool,
+) -> Option<(&'a PathBuf, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded_buf = looks_like_tilde(trimmed).then(|| expand_tilde_path(trimmed));
+    let effective = expanded_buf
+        .as_deref()
+        .map(|p| p.to_string_lossy())
+        .unwrap_or(std::borrow::Cow::Borrowed(trimmed));
+    let eff_ref = effective.as_ref();
+    let is_abs = looks_like_abs_str(eff_ref);
+    let has_sep = eff_ref.contains('/') || eff_ref.contains('\\');
+
+    let disp = crate::roots::RootDispatcher::new(
+        children.to_vec(),
+        crate::roots::DispatcherConfig::default(),
+    );
+    if !require_sep_for_rel || is_abs || has_sep {
+        if let Some((matched, rest)) = disp.route_path(eff_ref) {
+            if let Some(child) = children
+                .iter()
+                .find(|c| astrolabe_core::paths::paths_eq_normalized(c, matched))
+            {
+                return Some((child, (!rest.is_empty()).then_some(rest)));
+            }
+        }
+    }
+    let rel_under_parent = if is_abs {
+        astrolabe_core::paths::strip_prefix_normalized(parent, Path::new(eff_ref))
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+    } else {
+        Some(eff_ref.replace('\\', "/"))
+    };
+    let rel = rel_under_parent?;
+    let clean = rel.trim_start_matches("./");
+    let (first, rest) = match clean.split_once('/') {
+        Some((f, r)) => (f, r),
+        None => {
+            if require_sep_for_rel && !is_abs {
+                return None;
+            }
+            (clean, "")
+        }
+    };
+    if first.is_empty() || first == "." || first == ".." {
+        return None;
+    }
+    let canon_first = std::fs::canonicalize(parent.join(first)).ok()?;
+    let child = children
+        .iter()
+        .find(|c| astrolabe_core::paths::paths_eq_normalized(c, &canon_first))?;
+    Some((child, (!rest.is_empty()).then_some(rest.to_string())))
+}
+
+/// If a relative `path` / `path_filter` uniquely exists inside exactly one
+/// direct child git repository (exact path match, or prefix match on the last
+/// path segment such as `model/log` -> `model/log.go`), return that child.
+///
+/// Returns `None` conservatively if any sibling child repo is unreadable
+/// (`PermissionDenied`), so an unreadable repo cannot be silently skipped.
+fn unique_child_containing_path<'a>(children: &'a [PathBuf], raw: &str) -> Option<&'a PathBuf> {
+    let normalized = raw.trim().replace('\\', "/");
+    let clean = normalized.trim_start_matches("./").trim_end_matches('/');
+    if clean.is_empty() || looks_like_abs_str(clean) || looks_like_tilde(clean) {
+        return None;
+    }
+    if clean.split('/').any(|seg| seg.is_empty() || seg == "..") {
+        return None;
+    }
+    // If any sibling child is unreadable, uniqueness cannot be proven.
+    if children.iter().any(|c| probe_dir_readable(c).is_err()) {
+        return None;
+    }
+    let mut exact: Vec<&PathBuf> = Vec::new();
+    for c in children {
+        match std::fs::metadata(c.join(clean)) {
+            Ok(_) => exact.push(c),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(_) => {}
+        }
+    }
+    if exact.len() == 1 {
+        return Some(exact[0]);
+    }
+    if exact.len() > 1 {
+        return None;
+    }
+    // Prefix match on last segment inside its existing parent directory (e.g.
+    // `model/log` matching `model/log.go`).
+    let (parent_rel, stem) = match clean.rsplit_once('/') {
+        Some((p, s)) => (p, s),
+        None => ("", clean),
+    };
+    let mut prefix_hits: Vec<&PathBuf> = Vec::new();
+    for child in children {
+        let dir = if parent_rel.is_empty() {
+            child.clone()
+        } else {
+            child.join(parent_rel)
+        };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(_) => continue,
+        };
+        let found = entries.flatten().any(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            (!s.starts_with('.') || stem.starts_with('.')) && s.starts_with(stem)
+        });
+        if found {
+            prefix_hits.push(child);
+            if prefix_hits.len() > 1 {
+                return None;
+            }
+        }
+    }
+    (prefix_hits.len() == 1).then(|| prefix_hits[0])
 }
 
 fn server_config_with_instructions(instructions: String) -> ServerConfig {
@@ -4475,6 +4961,7 @@ struct RouteOutcome {
     hint: String,
     path: Option<String>,
     note: Option<String>,
+    requested_root: Option<String>,
 }
 
 /// With an explicit `root`, make `path` / `path_filter` child-relative: an
@@ -4537,15 +5024,20 @@ fn path_relative_to_index_root(root: &Path, path: Option<&str>) -> Result<Option
     let Some(raw) = path.map(str::trim).filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    let slashed = raw.replace('\\', "/");
-    let absolute = slashed.starts_with('/') || slashed.as_bytes().get(1) == Some(&b':');
-    if absolute && !astrolabe_core::paths::is_under_normalized(root, Path::new(raw)) {
+    let expanded_buf = looks_like_tilde(raw).then(|| expand_tilde_path(raw));
+    let effective = expanded_buf
+        .as_deref()
+        .map(|p| p.to_string_lossy())
+        .unwrap_or(std::borrow::Cow::Borrowed(raw));
+    let eff_ref = effective.as_ref();
+    let absolute = looks_like_abs_str(eff_ref);
+    if absolute && !astrolabe_core::paths::is_under_normalized(root, Path::new(eff_ref)) {
         return Err(format!(
             "path/path_filter '{raw}' is outside index_root={}; keep index_root unchanged and use a path within it.",
             astrolabe_core::paths::display_path(root)
         ));
     }
-    let relative = astrolabe_core::paths::normalize_path_filter_under(root, raw);
+    let relative = astrolabe_core::paths::normalize_path_filter_under(root, eff_ref);
     if relative.split('/').any(|component| component == "..") {
         return Err(
             "path/path_filter must not contain '..' components; use a path within index_root."
@@ -4679,7 +5171,13 @@ impl AstrolabeServer {
                 Err(err) => return err,
             };
             let mut params = params;
-            let _requested_scope = query_scope::enter(params.index_root.as_deref(), &route.hint);
+            let _requested_scope = query_scope::enter(
+                route
+                    .requested_root
+                    .as_deref()
+                    .or(params.index_root.as_deref()),
+                &route.hint,
+            );
             params.path_filter = route.path.clone();
             params.root = (!route.hint.is_empty()).then(|| route.hint.clone());
             let result = self.resolve_contx_inner(params, &route.hint);
@@ -4820,7 +5318,13 @@ impl AstrolabeServer {
             Ok(route) => route,
             Err(err) => return err,
         };
-        let _requested_scope = query_scope::enter(params.index_root.as_deref(), &route.hint);
+        let _requested_scope = query_scope::enter(
+            route
+                .requested_root
+                .as_deref()
+                .or(params.index_root.as_deref()),
+            &route.hint,
+        );
         params.path = if omitted_path && query_scope::active() {
             None
         } else {
@@ -4853,7 +5357,7 @@ impl AstrolabeServer {
                 }
             }
         }
-        self.with_precise(&route.hint, true, move |session| {
+        let result = self.with_precise(&route.hint, true, move |session| {
             let mut result = self.coord_note_once(crate::precise_tools::run_find_refs(
                 params,
                 session.precise.as_ref(),
@@ -4862,7 +5366,8 @@ impl AstrolabeServer {
                 result = prepend_tool_note(result, note);
             }
             result
-        })
+        });
+        Self::with_route_note(result, &route.note)
     }
 
     #[tool(description = crate::precise_tools::GOTO_DEF_DESC)]
@@ -4879,9 +5384,15 @@ impl AstrolabeServer {
             Ok(route) => route,
             Err(err) => return err,
         };
-        let _requested_scope = query_scope::enter(params.index_root.as_deref(), &route.hint);
+        let _requested_scope = query_scope::enter(
+            route
+                .requested_root
+                .as_deref()
+                .or(params.index_root.as_deref()),
+            &route.hint,
+        );
         params.path = route.path.unwrap_or_default();
-        self.with_precise(&route.hint, true, move |session| {
+        let result = self.with_precise(&route.hint, true, move |session| {
             // Use site is enough for a later find_refs without path
             // (fix_path keeps a file that contains the symbol).
             if let Some(sym) = params
@@ -4896,7 +5407,8 @@ impl AstrolabeServer {
                 params,
                 session.precise.as_ref(),
             ))
-        })
+        });
+        Self::with_route_note(result, &route.note)
     }
 
     #[tool(description = crate::precise_tools::GET_DIAG_DESC)]
@@ -4913,11 +5425,18 @@ impl AstrolabeServer {
             Ok(route) => route,
             Err(err) => return err,
         };
-        let _requested_scope = query_scope::enter(params.index_root.as_deref(), &route.hint);
+        let _requested_scope = query_scope::enter(
+            route
+                .requested_root
+                .as_deref()
+                .or(params.index_root.as_deref()),
+            &route.hint,
+        );
         params.path = route.path.unwrap_or_default();
-        self.with_precise(&route.hint, false, move |session| {
+        let result = self.with_precise(&route.hint, false, move |session| {
             crate::precise_tools::run_get_diag(params, session.precise.as_ref())
-        })
+        });
+        Self::with_route_note(result, &route.note)
     }
 
     #[tool(
@@ -4947,7 +5466,13 @@ impl AstrolabeServer {
                 Ok(route) => route,
                 Err(err) => return err,
             };
-            let _requested_scope = query_scope::enter(params.index_root.as_deref(), &route.hint);
+            let _requested_scope = query_scope::enter(
+                route
+                    .requested_root
+                    .as_deref()
+                    .or(params.index_root.as_deref()),
+                &route.hint,
+            );
             params.path_filter = route.path.clone();
             params.root = (!route.hint.is_empty()).then(|| route.hint.clone());
             let result = self.guarded("find_symbol", &route.hint, &signature, || {
@@ -5464,17 +5989,115 @@ impl AstrolabeServer {
                 }
             }
 
+            // Multi-repo parent passed as `index_root` (e.g. `/Users/.../newapi`):
+            // if `path_filter` does not name an explicit child repo prefix,
+            // run bounded cross-child search directly across its direct child
+            // git repositories instead of failing with a non-git error.
+            let mut pre_resolved_root: Option<PathBuf> = None;
+            let candidate_index_root =
+                self.effective_override_raw(params.index_root.as_deref(), params.root.as_deref());
+            if let Some(raw_parent) = candidate_index_root {
+                if let Ok(resolved_parent) = resolve_call_index_root(raw_parent) {
+                    if let Some(dispatch) = self.dispatch.as_ref().filter(|_| {
+                        self.primary.is_dormant()
+                            && astrolabe_core::paths::paths_eq_normalized(
+                                &resolved_parent,
+                                &self.root,
+                            )
+                    }) {
+                        let explicit_child_prefix = params
+                            .path_filter
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|p| {
+                                match_child_prefix(&resolved_parent, &dispatch.children, p, true)
+                                    .is_some()
+                            });
+                        if !explicit_child_prefix {
+                            let validated_filter = match path_relative_to_index_root(
+                                &resolved_parent,
+                                params.path_filter.as_deref(),
+                            ) {
+                                Ok(f) => f,
+                                Err(msg) => return self.finish_error(msg),
+                            };
+                            if self.is_shutting_down() {
+                                return self.shutting_down_error();
+                            }
+                            params.path_filter = validated_filter;
+                            return self.search_code_cross_child(dispatch, &params);
+                        }
+                    } else if !self.primary.knobs.allow_non_git_root
+                        && resolved_parent.parent().is_some()
+                        && !is_home_dir(&resolved_parent)
+                        && self.find_covering_session(&resolved_parent).is_none()
+                        && !is_indexable_root(&resolved_parent)
+                    {
+                        let children = child_git_repos(&resolved_parent);
+                        // Only bypass cross-child search when `path_filter`
+                        // explicitly names a child repo prefix (`<child>/...`,
+                        // symlinked child prefix, or absolute/`~/` path inside
+                        // a child); bare relative segments like `model` still
+                        // scan across all children so sibling repos are not
+                        // shadowed.
+                        let explicit_child_prefix = params
+                            .path_filter
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|p| {
+                                match_child_prefix(&resolved_parent, &children, p, true).is_some()
+                            });
+                        if children.len() >= 2 && !explicit_child_prefix {
+                            let validated_filter = match path_relative_to_index_root(
+                                &resolved_parent,
+                                params.path_filter.as_deref(),
+                            ) {
+                                Ok(f) => f,
+                                Err(msg) => return self.finish_error(msg),
+                            };
+                            if self.is_shutting_down() {
+                                return self.shutting_down_error();
+                            }
+                            params.path_filter = validated_filter;
+                            let deadline = std::time::Instant::now()
+                                + std::time::Duration::from_secs(
+                                    self.primary.knobs.cross_search_secs,
+                                );
+                            let ready = self.snapshot_ready_for_children(&children);
+                            return self.search_code_cross_child_for(
+                                &resolved_parent,
+                                &children,
+                                &self.primary.knobs,
+                                ready,
+                                &params,
+                                deadline,
+                            );
+                        }
+                    }
+                    pre_resolved_root = Some(resolved_parent);
+                }
+            }
+
             // The query is a search string, never a routing hint.
-            let route = match self.resolve_call_root(
+            let route = match self.resolve_call_root_with_pre_resolved(
                 params.index_root.as_deref(),
                 params.root.as_deref(),
                 params.path_filter.as_deref(),
                 None,
+                pre_resolved_root,
             ) {
                 Ok(route) => route,
                 Err(err) => return err,
             };
-            let _requested_scope = query_scope::enter(params.index_root.as_deref(), &route.hint);
+            let _requested_scope = query_scope::enter(
+                route
+                    .requested_root
+                    .as_deref()
+                    .or(params.index_root.as_deref()),
+                &route.hint,
+            );
             params.path_filter = route.path.clone();
             params.root = (!route.hint.is_empty()).then(|| route.hint.clone());
             if let Some(building) = self.building_session(&route.hint) {
@@ -5513,15 +6136,40 @@ impl AstrolabeServer {
         params: &SearchParams,
         deadline: std::time::Instant,
     ) -> CallToolResult {
+        let ready_snapshot = session::snapshot_ready_children(dispatch);
+        self.search_code_cross_child_for(
+            &self.root,
+            &dispatch.children,
+            &dispatch.knobs,
+            ready_snapshot,
+            params,
+            deadline,
+        )
+    }
+
+    /// Cross-child `search_code` over an arbitrary multi-project parent
+    /// directory and its direct child git repositories: read-only snapshot of
+    /// clean resident indices plus bounded on-disk scan of cold children, with
+    /// zero session activation, residency churn, or store writes.
+    #[allow(clippy::too_many_lines)]
+    fn search_code_cross_child_for(
+        &self,
+        parent_root: &Path,
+        children: &[PathBuf],
+        knobs: &McpKnobs,
+        ready_snapshot: Vec<(PathBuf, Arc<RootSession>, Arc<RepoIndex>)>,
+        params: &SearchParams,
+        deadline: std::time::Instant,
+    ) -> CallToolResult {
         const PER_CHILD_FILE_FLOOR: usize = 5_000;
         const HIT_CAP: usize = 50_000;
 
         let mut params = params.clone();
         let regex_downgraded = apply_code_fragment_literal(&mut params);
-        params.path_filter = normalize_filter_for_root(&self.root, params.path_filter.as_deref());
+        params.path_filter = normalize_filter_for_root(parent_root, params.path_filter.as_deref());
         let plan = match SearchPlan::new(&params) {
             Ok(plan) => plan,
-            Err(error) => return self.finish_at(&self.root, text_error(error)),
+            Err(error) => return self.finish_at(parent_root, text_error(error)),
         };
         let text_matcher = match astrolabe_core::text_search::build_matcher(
             &params.query,
@@ -5530,15 +6178,13 @@ impl AstrolabeServer {
         ) {
             Ok(matcher) => matcher,
             Err(error) => {
-                return self.finish_at(&self.root, text_error(per_line_query_error(error)))
+                return self.finish_at(parent_root, text_error(per_line_query_error(error)))
             }
         };
         let excluded = |path: &str| plan.exclude.as_ref().is_some_and(|set| set.is_match(path));
         let included = |path: &str| query_scope::matches_glob(plan.include.as_ref(), path);
         let counting = params.count_only || params.aggregate.is_some();
         let strings_are_code = params.query.contains(['"', '\'', '`']);
-
-        let ready_snapshot = session::snapshot_ready_children(dispatch);
 
         enum ChildSource {
             Indexed(Arc<RootSession>, Arc<RepoIndex>),
@@ -5551,7 +6197,7 @@ impl AstrolabeServer {
             source: ChildSource,
         }
 
-        let sorted_children = sorted_unique_children(&dispatch.children);
+        let sorted_children = sorted_unique_children(children);
         let children_total = sorted_children.len();
 
         let mut child_roots: HashMap<String, PathBuf> = HashMap::with_capacity(children_total);
@@ -5599,7 +6245,7 @@ impl AstrolabeServer {
         let mut unsearched_children: Vec<String> = Vec::new();
         let mut stop_reason: Option<&'static str> = None;
 
-        let max_children = dispatch.knobs.cross_search_max_children;
+        let max_children = knobs.cross_search_max_children;
         if exec_order.len() > max_children {
             for overflow in exec_order.drain(max_children..) {
                 unsearched_children.push(overflow.name);
@@ -5611,8 +6257,8 @@ impl AstrolabeServer {
             .iter()
             .filter(|c| matches!(c.source, ChildSource::OnDisk))
             .count();
-        let mut remaining_files = dispatch.knobs.cross_search_max_files;
-        let file_floor = PER_CHILD_FILE_FLOOR.min(dispatch.knobs.cross_search_max_files / 2);
+        let mut remaining_files = knobs.cross_search_max_files;
+        let file_floor = PER_CHILD_FILE_FLOOR.min(knobs.cross_search_max_files / 2);
         let cancel = cancel::current();
         let is_cancelled = || cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
 
@@ -5895,9 +6541,14 @@ impl AstrolabeServer {
                     children_indexed += 1;
                 }
                 ChildSource::OnDisk => {
-                    let share = (remaining_files / remaining_cold_children.max(1)).max(1);
-                    let child_file_limit = remaining_files.min(share.max(file_floor));
                     remaining_cold_children = remaining_cold_children.saturating_sub(1);
+                    if probe_dir_readable(&child.root).is_err() {
+                        unsearched_children.push(child.name.clone());
+                        stop_reason.get_or_insert("permission_denied");
+                        continue;
+                    }
+                    let share = (remaining_files / (remaining_cold_children + 1)).max(1);
+                    let child_file_limit = remaining_files.min(share.max(file_floor));
 
                     let code_max_file_bytes =
                         astrolabe_core::scan::ScanOptions::default().max_file_bytes;
@@ -6092,7 +6743,7 @@ impl AstrolabeServer {
             && unsearched_children.is_empty()
             && stop_reason.is_none();
         let children_searched = children_indexed + children_on_disk;
-        let non_git_dirs = non_git_sibling_dirs(&self.root, &dispatch.children);
+        let non_git_dirs = non_git_sibling_dirs(parent_root, children);
         let non_git_note = format_non_git_sibling_note(&non_git_dirs);
 
         if complete
@@ -6108,7 +6759,7 @@ impl AstrolabeServer {
                 msg.push('\n');
                 msg.push_str(non_git_note.trim_end());
             }
-            return self.finish_at(&self.root, text_error(msg));
+            return self.finish_at(parent_root, text_error(msg));
         }
 
         let excluded_suffix = if excluded_children_count > 0 {
@@ -6214,7 +6865,7 @@ impl AstrolabeServer {
                 );
             }
             return self.result_on(
-                &self.root,
+                parent_root,
                 "search_code",
                 body,
                 structured,
@@ -6293,7 +6944,7 @@ impl AstrolabeServer {
                 obj.insert("shown".into(), json!(shown));
             }
             return self.result_on(
-                &self.root,
+                parent_root,
                 "search_code",
                 body,
                 structured,
@@ -6376,7 +7027,7 @@ impl AstrolabeServer {
                 obj.insert("next_offset".into(), json!(0));
             }
             return self.result_on(
-                &self.root,
+                parent_root,
                 "search_code",
                 body,
                 structured,
@@ -6488,7 +7139,7 @@ impl AstrolabeServer {
             obj.insert("bodies".into(), json!(bodies));
         }
         self.result_on(
-            &self.root,
+            parent_root,
             "search_code",
             body,
             structured,
@@ -17877,6 +18528,17 @@ mod mcp_routing_tests {
                 "tool `{}` must clarify index_root requirement: {desc}",
                 tool.name
             );
+            let required = tool
+                .input_schema
+                .get("required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                required.iter().any(|v| v.as_str() == Some("index_root")),
+                "tool `{}` must include index_root in JSON Schema required: {required:?}",
+                tool.name
+            );
         }
 
         let startup_disp =
@@ -18421,6 +19083,553 @@ mod mcp_routing_tests {
         );
 
         server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn multi_repo_parent_index_root_supports_cross_child_search_and_narrowed_routing() {
+        let parent = tmp("unattached_multirepo_parent");
+        let startup_dir = parent.join("plain_startup");
+        let ws = parent.join("workspace");
+        let alpha = ws.join("ai-proxy");
+        let beta = ws.join("web-app");
+        std::fs::create_dir_all(&startup_dir).unwrap();
+        std::fs::create_dir_all(alpha.join(".git")).unwrap();
+        std::fs::create_dir_all(alpha.join("model")).unwrap();
+        std::fs::write(
+            alpha.join("model").join("log.go"),
+            "package model\nfunc SharedWorkspaceNeedle() int { return 1 }\nfunc AlphaOnlySymbol() {}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(beta.join(".git")).unwrap();
+        std::fs::create_dir_all(beta.join("src").join("model")).unwrap();
+        std::fs::write(
+            beta.join("src").join("model").join("log.ts"),
+            "export function SharedWorkspaceNeedle() { return 2; }\nexport function BetaOnlySymbol() {}\n",
+        )
+        .unwrap();
+
+        let mut server = AstrolabeServer::with_unattached_knobs(
+            startup_dir.clone(),
+            "startup directory is not inside a git repository",
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.set_structured_output(false);
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        // 1. search_code on multi-repo parent runs cross-child search across both repos.
+        let cross = text(&server.search_code(Parameters(SearchParams {
+            index_root: Some(ws_str.clone()),
+            ..search_params("SharedWorkspaceNeedle")
+        })));
+        assert!(
+            cross.contains("cross-child search across 2/2 sub-repos"),
+            "{cross}"
+        );
+        assert!(cross.contains("ai-proxy/model/log.go"), "{cross}");
+        assert!(cross.contains("web-app/src/model/log.ts"), "{cross}");
+        assert!(
+            !ws.join(".astrolabe").exists(),
+            "cross-child search on parent workspace must not write .astrolabe/ into parent"
+        );
+
+        // 2. search_code with bare relative substring `model/log` must NOT shadow
+        // nested matches in sibling repos (`web-app/src/model/log.ts`).
+        let cross_sub = text(&server.search_code(Parameters(SearchParams {
+            index_root: Some(ws_str.clone()),
+            path_filter: Some("model/log".into()),
+            ..search_params("SharedWorkspaceNeedle")
+        })));
+        assert!(cross_sub.contains("ai-proxy/model/log.go"), "{cross_sub}");
+        assert!(
+            cross_sub.contains("web-app/src/model/log.ts"),
+            "{cross_sub}"
+        );
+
+        // 3. search_code with explicit child prefix routes directly to that child.
+        let prefix_search = until_ready(|| {
+            server.search_code(Parameters(SearchParams {
+                index_root: Some(ws_str.clone()),
+                path_filter: Some("web-app/src".into()),
+                ..search_params("SharedWorkspaceNeedle")
+            }))
+        });
+        assert!(
+            prefix_search.contains("src/model/log.ts"),
+            "{prefix_search}"
+        );
+        assert!(!prefix_search.contains("ai-proxy/"), "{prefix_search}");
+
+        // 4. find_symbol on multi-repo parent with unique subpath stem `model/log`
+        // auto-routes to `ai-proxy` instead of hard-refusing.
+        let narrowed_sym = until_ready(|| {
+            server.find_symbol(Parameters(QueryParams {
+                index_root: Some(ws_str.clone()),
+                ..sym("AlphaOnlySymbol", None, Some("model/log"))
+            }))
+        });
+        assert!(narrowed_sym.contains("AlphaOnlySymbol"), "{narrowed_sym}");
+        assert!(
+            narrowed_sym.contains("routed index_root="),
+            "{narrowed_sym}"
+        );
+
+        // 5. find_symbol with explicit child prefix routes to `web-app`.
+        let prefix_sym = until_ready(|| {
+            server.find_symbol(Parameters(QueryParams {
+                index_root: Some(ws_str.clone()),
+                ..sym("BetaOnlySymbol", None, Some("web-app/src/model/log.ts"))
+            }))
+        });
+        assert!(prefix_sym.contains("BetaOnlySymbol"), "{prefix_sym}");
+
+        // 6. resolve_contx mentioning child name in task_description routes cleanly.
+        let routed_ctx = until_ready(|| {
+            server.resolve_contx(Parameters(ResolveContextParams {
+                root: None,
+                index_root: Some(ws_str.clone()),
+                task_description: "inspect ai-proxy log model".into(),
+                budget_tokens: 1500,
+                dedup: Some(false),
+                agent_id: None,
+                offset: 0,
+                path_filter: None,
+            }))
+        });
+        assert!(routed_ctx.contains("model/log.go"), "{routed_ctx}");
+
+        // 7. Ambiguous find_symbol (no path_filter) on multi-repo parent still refuses cleanly.
+        let ambig = server.find_symbol(Parameters(QueryParams {
+            index_root: Some(ws_str.clone()),
+            ..sym("AlphaOnlySymbol", None, None)
+        }));
+        assert_eq!(ambig.is_error, Some(true));
+        let ambig_text = text(&ambig);
+        assert!(
+            ambig_text.contains("not inside a git repository"),
+            "{ambig_text}"
+        );
+        assert!(ambig_text.contains("ai-proxy"), "{ambig_text}");
+        assert!(ambig_text.contains("web-app"), "{ambig_text}");
+
+        // 8. Traversal (`..`) and outside-root absolute paths MUST be rejected
+        // on multi-repo parent calls across goto_def, get_diag, resolve_contx, and search_code.
+        let bad_goto = server.goto_def(Parameters(crate::precise_tools::GotoDefParams {
+            root: None,
+            index_root: Some(ws_str.clone()),
+            path: "ai-proxy/../../outside.rs".into(),
+            symbol: Some("x".into()),
+            line: Some(0),
+            character: None,
+            budget_tokens: 400,
+            offset: None,
+        }));
+        assert_eq!(bad_goto.is_error, Some(true));
+        assert!(
+            text(&bad_goto).contains("must not contain '..'"),
+            "{}",
+            text(&bad_goto)
+        );
+
+        let bad_diag = server.get_diag(Parameters(crate::precise_tools::GetDiagParams {
+            root: None,
+            index_root: Some(ws_str.clone()),
+            path: "ai-proxy/../../outside.rs".into(),
+            lsp: Some(false),
+            severity: None,
+            budget_tokens: 400,
+        }));
+        assert_eq!(bad_diag.is_error, Some(true));
+        assert!(
+            text(&bad_diag).contains("must not contain '..'"),
+            "{}",
+            text(&bad_diag)
+        );
+
+        let bad_ctx = server.resolve_contx(Parameters(ResolveContextParams {
+            root: None,
+            index_root: Some(ws_str.clone()),
+            task_description: "inspect ai-proxy".into(),
+            budget_tokens: 400,
+            dedup: Some(false),
+            agent_id: None,
+            offset: 0,
+            path_filter: Some("/etc/passwd".into()),
+        }));
+        assert_eq!(bad_ctx.is_error, Some(true));
+        assert!(
+            text(&bad_ctx).contains("outside index_root"),
+            "{}",
+            text(&bad_ctx)
+        );
+
+        let bad_search_rel = server.search_code(Parameters(SearchParams {
+            index_root: Some(ws_str.clone()),
+            path_filter: Some("../../etc/passwd".into()),
+            ..search_params("SharedWorkspaceNeedle")
+        }));
+        assert_eq!(bad_search_rel.is_error, Some(true));
+        assert!(
+            text(&bad_search_rel).contains("must not contain '..'"),
+            "{}",
+            text(&bad_search_rel)
+        );
+
+        let bad_search_abs = server.search_code(Parameters(SearchParams {
+            index_root: Some(ws_str),
+            path_filter: Some("/etc/passwd".into()),
+            ..search_params("SharedWorkspaceNeedle")
+        }));
+        assert_eq!(bad_search_abs.is_error, Some(true));
+        assert!(
+            text(&bad_search_abs).contains("outside index_root"),
+            "{}",
+            text(&bad_search_abs)
+        );
+
+        assert!(!ws.join(".astrolabe").exists());
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn bare_child_name_filter_in_cross_search_does_not_shadow_sibling_subdirs() {
+        let parent = tmp("unattached_bare_child_name");
+        let startup_dir = parent.join("plain_startup");
+        let ws = parent.join("workspace");
+        let model_repo = ws.join("model");
+        let web_repo = ws.join("web-app");
+        std::fs::create_dir_all(&startup_dir).unwrap();
+        std::fs::create_dir_all(model_repo.join(".git")).unwrap();
+        std::fs::write(
+            model_repo.join("types.rs"),
+            "pub const BARE_NAME_NEEDLE: u8 = 1;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(web_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(web_repo.join("src").join("model")).unwrap();
+        std::fs::write(
+            web_repo.join("src").join("model").join("log.ts"),
+            "export const BARE_NAME_NEEDLE = 2;\n",
+        )
+        .unwrap();
+
+        let mut server = AstrolabeServer::with_unattached_knobs(
+            startup_dir.clone(),
+            "startup directory is not inside a git repository",
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.set_structured_output(false);
+
+        let res = text(&server.search_code(Parameters(SearchParams {
+            index_root: Some(ws.to_string_lossy().into_owned()),
+            path_filter: Some("model".into()),
+            ..search_params("BARE_NAME_NEEDLE")
+        })));
+        assert!(res.contains("model/types.rs"), "{res}");
+        assert!(
+            res.contains("web-app/src/model/log.ts"),
+            "bare `model` path_filter must search across siblings too: {res}"
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn unattached_codex_schema_marks_index_root_required_once_as_string() {
+        let parent = tmp("unattached_codex_schema");
+        let startup_dir = parent.join("plain_startup");
+        std::fs::create_dir_all(&startup_dir).unwrap();
+        let server = AstrolabeServer::with_unattached(
+            startup_dir,
+            "startup directory is not inside a git repository",
+            crate::context::ClientContext::load("codex").expect("codex context"),
+        );
+        for tool in server.listed_tools() {
+            let required = tool
+                .input_schema
+                .get("required")
+                .and_then(Value::as_array)
+                .expect("required array");
+            let count = required
+                .iter()
+                .filter(|v| v.as_str() == Some("index_root"))
+                .count();
+            assert_eq!(
+                count, 1,
+                "tool `{}` must list index_root in required exactly once: {required:?}",
+                tool.name
+            );
+            let ty = tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("index_root"))
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str);
+            assert_eq!(
+                ty,
+                Some("string"),
+                "tool `{}` index_root type must stay string under OpenAI schema sanitization",
+                tool.name
+            );
+        }
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn unattached_tolerates_abs_path_file_index_root_and_abs_root_without_cross_session_leak() {
+        let parent = tmp("unattached_abs_and_isolation");
+        let startup_dir = parent.join("plain_startup");
+        let repo = parent.join("repo_a");
+        std::fs::create_dir_all(&startup_dir).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let file = repo.join("src").join("lib.rs");
+        std::fs::write(&file, "pub fn isolated_symbol_fn() -> u8 { 42 }\n").unwrap();
+
+        let mut server = AstrolabeServer::with_unattached_knobs(
+            startup_dir.clone(),
+            "startup directory is not inside a git repository",
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.set_structured_output(false);
+
+        // 1. Omitted index_root with explicit absolute path_filter infers repo root.
+        let inferred = until_ready(|| {
+            server.find_symbol(Parameters(QueryParams {
+                index_root: None,
+                ..sym("isolated_symbol_fn", None, Some(file.to_str().unwrap()))
+            }))
+        });
+        assert!(inferred.contains("isolated_symbol_fn"), "{inferred}");
+        assert!(inferred.contains("inferred index_root="), "{inferred}");
+
+        // 2. Passing a file path as index_root (with path_filter=None) folds it into path.
+        let file_as_root = until_ready(|| {
+            server.find_symbol(Parameters(QueryParams {
+                index_root: Some(file.to_string_lossy().into_owned()),
+                ..sym("isolated_symbol_fn", None, None)
+            }))
+        });
+        assert!(
+            file_as_root.contains("isolated_symbol_fn"),
+            "{file_as_root}"
+        );
+
+        // 3. Passing an absolute path in `root` (with index_root=None) is promoted.
+        let abs_root_param = until_ready(|| {
+            server.find_symbol(Parameters(QueryParams {
+                root: Some(repo.to_string_lossy().into_owned()),
+                index_root: None,
+                ..sym("isolated_symbol_fn", None, None)
+            }))
+        });
+        assert!(
+            abs_root_param.contains("isolated_symbol_fn"),
+            "{abs_root_param}"
+        );
+
+        // 4. Strict cross-session isolation: even with `repo_a` warm in dynamic_roots,
+        // another session omitting `index_root` with a relative path_filter MUST be
+        // refused (never leak `repo_a`!).
+        assert_eq!(dynamic_session_count(&server), 1);
+        let leaked = server.find_symbol(Parameters(QueryParams {
+            root: None,
+            index_root: None,
+            ..sym("isolated_symbol_fn", None, Some("src/lib.rs"))
+        }));
+        assert_eq!(leaked.is_error, Some(true));
+        let leaked_text = text(&leaked);
+        assert!(
+            leaked_text.contains("unattached (on-demand) mode"),
+            "{leaked_text}"
+        );
+        assert!(
+            leaked_text.contains("no local workspace or filesystem access"),
+            "{leaked_text}"
+        );
+        assert!(
+            !leaked_text.contains("isolated_symbol_fn"),
+            "must never leak symbols from another active dynamic session: {leaked_text}"
+        );
+
+        // Also verify bare `root="repo_a"` and `task_description="repo_a"` with
+        // `index_root=None` never leak the active dynamic session.
+        let leaked_root = server.find_symbol(Parameters(QueryParams {
+            root: Some("repo_a".into()),
+            index_root: None,
+            ..sym("isolated_symbol_fn", None, None)
+        }));
+        assert_eq!(leaked_root.is_error, Some(true));
+        assert!(
+            !text(&leaked_root).contains("isolated_symbol_fn"),
+            "{}",
+            text(&leaked_root)
+        );
+        let leaked_ctx = server.resolve_contx(Parameters(ResolveContextParams {
+            root: None,
+            index_root: None,
+            task_description: "inspect repo_a isolated_symbol_fn".into(),
+            budget_tokens: 400,
+            dedup: Some(false),
+            agent_id: None,
+            offset: 0,
+            path_filter: None,
+        }));
+        assert_eq!(leaked_ctx.is_error, Some(true));
+        assert!(
+            !text(&leaked_ctx).contains("lib.rs"),
+            "{}",
+            text(&leaked_ctx)
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_and_readonly_index_root_behave_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let parent = tmp("unattached_perms");
+        let startup_dir = parent.join("plain_startup");
+        let locked_dir = parent.join("tcc_locked");
+        let ro_repo = parent.join("readonly_repo");
+        std::fs::create_dir_all(&startup_dir).unwrap();
+        std::fs::create_dir_all(locked_dir.join(".git")).unwrap();
+        std::fs::write(locked_dir.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+
+        std::fs::create_dir_all(ro_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(ro_repo.join("src")).unwrap();
+        std::fs::write(
+            ro_repo.join("src").join("lib.rs"),
+            "pub fn readonly_visible_fn() -> u8 { 9 }\n",
+        )
+        .unwrap();
+
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let _g_locked = RestoreMode(locked_dir.clone(), 0o755);
+        std::fs::set_permissions(&ro_repo, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _g_ro = RestoreMode(ro_repo.clone(), 0o755);
+
+        // Skip permission assertions when running as root (CAP_DAC_OVERRIDE).
+        if std::fs::read_dir(&locked_dir).is_ok() {
+            drop(_g_locked);
+            drop(_g_ro);
+            let _ = std::fs::remove_dir_all(&parent);
+            return;
+        }
+
+        let mut server = AstrolabeServer::with_unattached_knobs(
+            startup_dir.clone(),
+            "startup directory is not inside a git repository",
+            quiet_knobs(),
+            8 << 20,
+        );
+        server.set_structured_output(false);
+
+        // 1. Unreadable dir (chmod 111, simulating macOS TCC) reports permission denied,
+        // NOT "not inside a git repository".
+        let denied = server.search_code(Parameters(SearchParams {
+            index_root: Some(locked_dir.to_string_lossy().into_owned()),
+            ..search_params("secret")
+        }));
+        assert_eq!(denied.is_error, Some(true));
+        let denied_text = text(&denied);
+        assert!(denied_text.contains("permission denied"), "{denied_text}");
+        assert!(
+            !denied_text.contains("not inside a git repository"),
+            "{denied_text}"
+        );
+
+        // 2. Read-only git repo (chmod 555: readable source, unwritable .astrolabe/)
+        // degrades cleanly to in-memory indexing and serves search_code + find_symbol.
+        let ro_str = ro_repo.to_string_lossy().into_owned();
+        let ro_sym = until_ready(|| {
+            server.find_symbol(Parameters(QueryParams {
+                index_root: Some(ro_str.clone()),
+                ..sym("readonly_visible_fn", None, None)
+            }))
+        });
+        assert!(ro_sym.contains("readonly_visible_fn"), "{ro_sym}");
+
+        let ro_search = until_ready(|| {
+            server.search_code(Parameters(SearchParams {
+                index_root: Some(ro_str.clone()),
+                ..search_params("readonly_visible_fn")
+            }))
+        });
+        assert!(ro_search.contains("src/lib.rs"), "{ro_search}");
+        assert!(
+            !ro_repo.join(".astrolabe").exists(),
+            "read-only repo must serve in memory without requiring .astrolabe/"
+        );
+
+        // 3. Multi-repo workspace containing an unreadable child repo (chmod 111):
+        // - cross-child search_code must report `confidence: partial` + `permission_denied`
+        //   (never falsely claim `confidence: exact`);
+        // - unique_child_containing_path must conservatively refuse to auto-route.
+        let perm_ws = parent.join("perm_ws");
+        let open_child = perm_ws.join("open_repo");
+        let locked_child = perm_ws.join("locked_repo");
+        std::fs::create_dir_all(open_child.join(".git")).unwrap();
+        std::fs::create_dir_all(open_child.join("model")).unwrap();
+        std::fs::write(
+            open_child.join("model").join("log.go"),
+            "package model\nfunc OpenRepoNeedle() {}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(locked_child.join(".git")).unwrap();
+        std::fs::write(locked_child.join("hidden.go"), "package hidden\n").unwrap();
+        std::fs::set_permissions(&locked_child, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let _g_child = RestoreMode(locked_child.clone(), 0o755);
+
+        let partial = text(&server.search_code(Parameters(SearchParams {
+            index_root: Some(perm_ws.to_string_lossy().into_owned()),
+            ..search_params("OpenRepoNeedle")
+        })));
+        assert!(
+            partial.contains("confidence: partial"),
+            "unreadable child repo must downgrade cross-child search to partial: {partial}"
+        );
+        assert!(
+            partial.contains("permission_denied"),
+            "partial reason must name permission_denied: {partial}"
+        );
+        assert!(
+            partial.contains("Unsearched") && partial.contains("locked_repo"),
+            "unreadable child must be listed under Unsearched: {partial}"
+        );
+
+        let refused_unique = server.find_symbol(Parameters(QueryParams {
+            index_root: Some(perm_ws.to_string_lossy().into_owned()),
+            ..sym("OpenRepoNeedle", None, Some("model/log"))
+        }));
+        assert_eq!(refused_unique.is_error, Some(true));
+        assert!(
+            text(&refused_unique).contains("not inside a git repository"),
+            "must not assume unique path match when a sibling child is unreadable: {}",
+            text(&refused_unique)
+        );
+
+        server.stop_watching();
+        drop(_g_child);
+        drop(_g_locked);
+        drop(_g_ro);
         let _ = std::fs::remove_dir_all(&parent);
     }
 }
