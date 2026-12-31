@@ -48,8 +48,9 @@ use crate::{
     openai_schema::sanitize_for_openai_tools,
     root::{is_indexable_root, non_git_index_root_message, resolve_call_index_root},
     session::{
-        self, activate_absolute_root, append_stale_note, run_barrier, start_idle_ticker,
-        start_root_indexing, teardown_all, BarrierEffect, DispatchState, RootSession,
+        self, activate_absolute_root, append_stale_note, repair_stale_indexed_paths, run_barrier,
+        start_idle_ticker, start_root_indexing, teardown_all, BarrierEffect, DispatchState,
+        RootSession, StaleDiskRepair,
     },
     TOOL_CATALOG_TTL_MS,
 };
@@ -974,22 +975,86 @@ fn is_doc_path(path: &str) -> bool {
 }
 
 /// `aggregate=top|dir|file` / `count_only`: counts and a total, no hit lines.
+enum FindByPathOutcome {
+    Done(CallToolResult, Option<String>),
+    RetryWithFreshIndex,
+}
+
+/// Candidate indexed paths to verify against disk `(mtime_ns, len)` when
+/// checking `find_symbol` freshness before native FS events land:
+/// - Positive hits: unique hit files (capped at 64; typically 1–5 files).
+/// - Zero hits: all indexed files matching `query_scope` and `path_filter`.
+fn symbol_freshness_candidates<'a>(
+    index: &'a RepoIndex,
+    hits: &[(String, usize)],
+    path_filter: Option<&str>,
+) -> Vec<&'a RelPath> {
+    if hits.is_empty() {
+        index
+            .graph()
+            .files
+            .iter()
+            .map(|f| &f.path)
+            .filter(|p| {
+                query_scope::allows(p.as_str())
+                    && path_filter.is_none_or(|f| p.as_str().contains(f))
+            })
+            .collect()
+    } else {
+        let symbols = &index.graph().symbols;
+        let mut seen = BTreeSet::new();
+        let mut paths = Vec::new();
+        for &(_, idx) in hits {
+            let file_id = symbols[idx].file;
+            if seen.insert(file_id) {
+                if let Some(file) = index.file(file_id) {
+                    paths.push(&file.path);
+                    if paths.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+        }
+        paths
+    }
+}
+
 fn render_search_counts(
     hits: &[SearchHit],
     aggregate: Option<&str>,
     offset: usize,
     complete: bool,
 ) -> String {
+    let mut per_file: BTreeMap<&str, usize> = BTreeMap::new();
+    for hit in hits {
+        *per_file.entry(hit.path.as_str()).or_default() += 1;
+    }
+    let file_counts: Vec<(&str, usize)> = per_file.into_iter().collect();
+    render_file_counts(&file_counts, aggregate, offset, complete)
+}
+
+/// Zero-per-hit-allocation counter/aggregator over `(repo_rel_path, hit_lines)`
+/// pairs (one entry per matching file). Produces output identical to
+/// [`render_search_counts`].
+fn render_file_counts(
+    file_counts: &[(&str, usize)],
+    aggregate: Option<&str>,
+    offset: usize,
+    complete: bool,
+) -> String {
     const MAX_ROWS: usize = 80;
-    let total = hits.len();
+    let mut total = 0usize;
     let mut all_files: BTreeSet<&str> = BTreeSet::new();
     let mut dirs: BTreeSet<&str> = BTreeSet::new();
     let mut tops: BTreeSet<&str> = BTreeSet::new();
-    // key -> (hits, files)
-    let mut rows: BTreeMap<&str, (usize, BTreeSet<&str>)> = BTreeMap::new();
-    for hit in hits {
-        let path = hit.path.as_str();
-        all_files.insert(path);
+    // key -> (hits, distinct_files_count)
+    let mut rows: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for &(path, count) in file_counts {
+        if count == 0 {
+            continue;
+        }
+        total += count;
+        let is_new_file = all_files.insert(path);
         let dir = path.rsplit_once('/').map_or(".", |(d, _)| d);
         dirs.insert(dir);
         let top = path.split_once('/').map_or(".", |(t, _)| t);
@@ -1001,8 +1066,10 @@ fn render_search_counts(
             _ => continue,
         };
         let row = rows.entry(key).or_default();
-        row.0 += 1;
-        row.1.insert(path);
+        row.0 += count;
+        if is_new_file {
+            row.1 += 1;
+        }
     }
     let completeness = if complete { "complete" } else { "incomplete" };
     let mut out = format!(
@@ -1012,10 +1079,8 @@ fn render_search_counts(
         tops.len()
     );
     if aggregate.is_some() {
-        let mut rows: Vec<(&str, usize, usize)> = rows
-            .into_iter()
-            .map(|(k, (n, f))| (k, n, f.len()))
-            .collect();
+        let mut rows: Vec<(&str, usize, usize)> =
+            rows.into_iter().map(|(k, (n, f))| (k, n, f)).collect();
         rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         let label = match aggregate {
             Some("top") => "per top-level dir",
@@ -3151,12 +3216,16 @@ confidence: unknown"
             Ok(plan) => plan,
             Err(error) => return self.finish_at(&session.root, text_error(error)),
         };
-        // Use the same line-pattern validator as the text-only ready path.
-        if let Err(error) =
-            astrolabe_core::text_search::build_matcher(&params.query, params.regex, plan.sensitive)
-        {
-            return self.finish_at(&session.root, text_error(per_line_query_error(error)));
-        }
+        let text_matcher = match astrolabe_core::text_search::build_matcher(
+            &params.query,
+            params.regex,
+            plan.sensitive,
+        ) {
+            Ok(matcher) => matcher,
+            Err(error) => {
+                return self.finish_at(&session.root, text_error(per_line_query_error(error)))
+            }
+        };
         let started = std::time::Instant::now();
         let scanned = astrolabe_core::scan::scan(
             &session.root,
@@ -3173,82 +3242,108 @@ confidence: unknown"
         }
         let counting = params.count_only || params.aggregate.is_some();
         let strings_are_code = params.query.contains(['"', '\'', '`']);
+        let candidates: Vec<&RelPath> = scanned
+            .files
+            .iter()
+            .filter(|rel| {
+                let path = rel.as_str();
+                query_scope::allows(path)
+                    && params
+                        .path_filter
+                        .as_deref()
+                        .is_none_or(|f| path.contains(f))
+                    && !plan.exclude.as_ref().is_some_and(|set| set.is_match(path))
+                    && query_scope::matches_glob(plan.include.as_ref(), path)
+            })
+            .collect();
+        let rels: Vec<&str> = candidates.iter().map(|rel| rel.as_str()).collect();
+        let cancel_flag = cancel::current();
+        let deadline = started + std::time::Duration::from_secs(MAX_SECONDS);
+        // Parallel ripgrep-backed scan across CPU cores (preserving input order),
+        // with lazy comment lexing only on files that actually matched.
+        let outcome = astrolabe_core::text_search::search_files_cancellable(
+            &session.root,
+            &rels,
+            &text_matcher,
+            TEXT_SEARCH_MAX_FILE_BYTES,
+            !counting,
+            Some(deadline),
+            cancel_flag.as_deref(),
+        );
+        let mut complete = !outcome.cancelled && !outcome.timed_out;
         let mut matches = Vec::new();
+        let mut file_counts: Vec<(&str, usize)> = Vec::new();
         let mut skipped = 0usize;
         let mut unlexed = BTreeSet::new();
-        let mut complete = true;
-        for rel in &scanned.files {
-            let path = rel.as_str();
-            if !query_scope::allows(path)
-                || params
-                    .path_filter
-                    .as_deref()
-                    .is_some_and(|f| !path.contains(f))
-                || plan.exclude.as_ref().is_some_and(|set| set.is_match(path))
-                || !query_scope::matches_glob(plan.include.as_ref(), path)
+        for (idx, mut file_hits) in outcome.hits {
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+                || std::time::Instant::now() >= deadline
             {
-                continue;
-            }
-            if cancel::is_cancelled() || started.elapsed().as_secs() >= MAX_SECONDS {
                 complete = false;
                 break;
             }
-            let full = session.root.join(path);
-            if std::fs::metadata(&full).is_ok_and(|m| m.len() > TEXT_SEARCH_MAX_FILE_BYTES) {
-                continue;
-            }
-            let Ok(text) = astrolabe_core::text::read_source(&full) else {
-                continue;
-            };
-            if text.contains('\0') {
-                continue;
-            }
-            let lines: Vec<&str> = text.lines().collect();
-            let mask = if params.skip_comments {
-                crate::code_mask::code_mask(path, &lines, strings_are_code)
-            } else {
-                None
-            };
-            for (idx, line) in lines.iter().enumerate() {
-                if !plan.matcher.is_match(line) {
+            let rel = candidates[idx];
+            let path = rel.as_str();
+            if params.skip_comments {
+                if astrolabe_core::Language::from_path(rel).is_none() && is_doc_path(path) {
+                    skipped += file_hits.len();
                     continue;
                 }
-                if params.skip_comments {
-                    if astrolabe_core::Language::from_path(rel).is_none() && is_doc_path(path) {
-                        skipped += 1;
-                        continue;
+                if crate::code_mask::has_lexer(path) {
+                    let text = astrolabe_core::text::read_source(&session.root.join(path))
+                        .unwrap_or_default();
+                    let lines: Vec<&str> = text.lines().collect();
+                    if let Some(mask) = crate::code_mask::code_mask(path, &lines, strings_are_code)
+                    {
+                        let before = file_hits.len();
+                        file_hits.retain(|hit| {
+                            let l = (hit.line as usize).saturating_sub(1);
+                            match (lines.get(l), mask.get(l)) {
+                                (Some(line), Some(m)) => plan
+                                    .matcher
+                                    .find_iter(line)
+                                    .any(|f| m.get(f.start()).copied().unwrap_or(true)),
+                                _ => true,
+                            }
+                        });
+                        skipped += before - file_hits.len();
                     }
-                    if let Some(mask) = &mask {
-                        if !plan
-                            .matcher
-                            .find_iter(line)
-                            .any(|hit| mask[idx].get(hit.start()).copied().unwrap_or(true))
-                        {
-                            skipped += 1;
-                            continue;
-                        }
-                    } else {
-                        unlexed.insert(crate::code_mask::type_label(path));
-                    }
+                } else if !file_hits.is_empty() {
+                    unlexed.insert(crate::code_mask::type_label(path));
                 }
-                matches.push(SearchHit {
-                    path: path.to_owned(),
-                    line: idx + 1,
-                    text: if counting {
-                        String::new()
-                    } else {
-                        clip_match_line(line, &params.query, Some(&plan.matcher))
-                    },
-                    text_only: true,
-                });
+            }
+            if file_hits.is_empty() {
+                continue;
+            }
+            if counting {
+                file_counts.push((path, file_hits.len()));
+            } else {
+                for hit in file_hits {
+                    matches.push(SearchHit {
+                        path: path.to_owned(),
+                        line: hit.line as usize,
+                        text: clip_match_line(&hit.text, &params.query, Some(&plan.matcher)),
+                        text_only: true,
+                    });
+                }
             }
         }
-        let total = matches.len();
-        let files = matches
-            .iter()
-            .map(|hit| hit.path.as_str())
-            .collect::<BTreeSet<_>>()
-            .len();
+        let total = if counting {
+            file_counts.iter().map(|(_, n)| *n).sum()
+        } else {
+            matches.len()
+        };
+        let files = if counting {
+            file_counts.len()
+        } else {
+            matches
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+        };
         let budget = clamp_budget(params.budget_tokens);
         let mut body = String::from(
             "confidence: exact (on-disk source literal scan; index still building in background; no symbol/role tags, [text-only])\n",
@@ -3262,8 +3357,8 @@ confidence: unknown"
         let mut shown = 0;
         let mut next_offset = None;
         if counting {
-            body.push_str(&render_search_counts(
-                &matches,
+            body.push_str(&render_file_counts(
+                &file_counts,
                 params.aggregate.as_deref(),
                 params.offset,
                 complete,
@@ -3339,13 +3434,21 @@ confidence: unknown"
         hint: &str,
         f: impl FnOnce(&RootSession, &RepoIndex) -> CallToolResult,
     ) -> CallToolResult {
-        self.with_index_barrier(hint, false, false, f)
+        self.with_index_barrier(hint, false, false, |session, index| f(session, &index))
     }
 
     fn with_fresh_index(
         &self,
         hint: &str,
         f: impl FnOnce(&RootSession, &RepoIndex) -> CallToolResult,
+    ) -> CallToolResult {
+        self.with_index_barrier(hint, true, true, |session, index| f(session, &index))
+    }
+
+    fn with_fresh_index_arc(
+        &self,
+        hint: &str,
+        f: impl FnOnce(&Arc<RootSession>, Arc<RepoIndex>) -> CallToolResult,
     ) -> CallToolResult {
         self.with_index_barrier(hint, true, true, f)
     }
@@ -3355,7 +3458,7 @@ confidence: unknown"
         hint: &str,
         barrier: bool,
         coverage_note: bool,
-        f: impl FnOnce(&RootSession, &RepoIndex) -> CallToolResult,
+        f: impl FnOnce(&Arc<RootSession>, Arc<RepoIndex>) -> CallToolResult,
     ) -> CallToolResult {
         if cancel::is_cancelled() {
             return text_error("Request cancelled. confidence: unknown");
@@ -3422,17 +3525,18 @@ confidence: unknown"
                 text_error(format!("Index build failed: {error}\nconfidence: unknown")),
             ),
             Snap::Ready(index) => {
-                let result = f(&session, &index);
+                let result = f(&session, Arc::clone(&index));
                 if !coverage_note || result.is_error == Some(true) {
                     result
                 } else {
+                    let current = session.snapshot_ready().unwrap_or(index);
                     let text = result
                         .content
                         .first()
                         .and_then(|block| block.as_text())
                         .map(|t| t.text.as_str())
                         .unwrap_or_default();
-                    match index.query_coverage_note(text, self.coverage_slot(&session)) {
+                    match current.query_coverage_note(text, self.coverage_slot(&session)) {
                         Some(note) => append_stale_note(result, &note),
                         None => result,
                     }
@@ -4915,18 +5019,11 @@ impl AstrolabeServer {
             return text_error(filesystem_path_as_query_error(&params.query));
         }
         let hint = params.root.clone().unwrap_or_default();
-        self.with_fresh_index(&hint, |session, index| {
+        self.with_fresh_index_arc(&hint, |session, mut index| {
             // Windows clients may send `crates\astrolabe-mcp` (or an absolute
             // path): match against `/`-separated index paths.
             params.path_filter =
                 normalize_filter_for_root(&session.root, params.path_filter.as_deref());
-            if let Some(message) = path_filter_error(
-                index,
-                params.path_filter.as_deref(),
-                params.index_root.as_deref(),
-            ) {
-                return self.finish_at(&session.root, text_error(message));
-            }
             let kind = match params.kind.as_deref() {
                 None => None,
                 Some(name) => match kind_from_name(name) {
@@ -4934,247 +5031,362 @@ impl AstrolabeServer {
                     Err(message) => return self.finish_at(&session.root, text_error(message)),
                 },
             };
-            // `*` + path_filter: file outline (file paths in query are rejected above).
-            if let Some(target) =
-                symbol_outline::outline_target(index, &params.query, params.path_filter.as_deref())
-            {
-                return match target {
-                    Ok(target) => {
-                        self.find_symbol_outline(&session.root, index, &params, kind, target)
-                    }
-                    Err(message) => self.finish_at(&session.root, text_error(message)),
-                };
-            }
-            let normalized = normalize_symbol_query(&params.query);
-            // "Class/method"（及 Type.method / A::b / pkg.Func）路径查询走层级
-            // 匹配器（Serena NamePathMatcher 对应物）。
-            // A symbol literally named `a::b` / `a.b` (shell `bats::on_failure`,
-            // Ruby `self.x`) wins over the hierarchical path reading.
-            let literal = params.query.trim();
-            let literal_hit = normalized.query != literal
-                && !literal.contains('/')
-                && index.names().has_exact(&index.graph().symbols, literal);
-            if normalized.query.contains('/') && !literal_hit {
-                let mut params = params.clone();
-                params.query = normalized.query;
-                return self.find_symbol_by_path(
-                    &session.root,
-                    index,
-                    &params,
-                    normalized.ignored.as_deref(),
-                );
-            }
-            let needle = if literal_hit {
-                literal.to_lowercase()
-            } else {
-                normalized.query.to_lowercase()
+            let mut repaired_once = false;
+            let mut extra_stale_note: Option<String> = None;
+            let finish_with_note = |res: CallToolResult, note: Option<String>| match note {
+                Some(n) => append_stale_note(res, &n),
+                None => res,
             };
-            // 命中对先收集 (锚点行, symbol 下标)，与展示列表同一排序源——
-            // include_body 只对"用户实际看到的" kept 前几个附体（审查 major：
-            // 原实现按 graph 构建序取前 5，可能对应被 budget 裁掉的符号）。
-            // 排序：精确名 > 前缀 > 子串，同档再按锚点行——避免真正的定义
-            // 因按路径排序排在后面而被 budget 截掉。
-            let exact_only = params.substring == Some(false);
-            // The query as typed (case kept): an exact-case name ranks first.
-            let typed = if literal_hit {
-                literal
-            } else {
-                normalized.query.as_str()
-            };
-            // 排序键：(档, 大小写不同, 类型优先, 测试路径靠后, exported 优先,
-            // path, start_line)；末位 idx 保证全序。
-            type RankKey<'a> = (u8, bool, u8, bool, bool, &'a str, u32);
-            let names = index.names();
-            let symbols = &index.graph().symbols;
-            let mut ranked: Vec<(RankKey, usize)> = Vec::new();
-            let mut test_path_cache: HashMap<FileId, bool> = HashMap::new();
-            let mut consider = |idx: usize, tier: u8| {
-                let symbol = &symbols[idx];
-                if kind.is_some_and(|k| symbol.kind != k) {
-                    return;
-                }
-                if let Some(file) = index.file(symbol.file) {
-                    if !query_scope::allows(file.path.as_str()) {
-                        return;
-                    }
-                    if params
-                        .path_filter
-                        .as_deref()
-                        .is_some_and(|f| !file.path.as_str().contains(f))
-                    {
-                        return;
-                    }
-                    let is_test = *test_path_cache
-                        .entry(symbol.file)
-                        .or_insert_with(|| is_test_path(file.path.as_str()));
-                    let key = (
-                        tier,
-                        !symbol.name.contains(typed),
-                        search_shape::kind_rank(symbol.kind),
-                        is_test,
-                        !symbol.exported,
-                        file.path.as_str(),
-                        symbol.start_line,
+            loop {
+                if let Some(message) = path_filter_error(
+                    &index,
+                    params.path_filter.as_deref(),
+                    params.index_root.as_deref(),
+                ) {
+                    return finish_with_note(
+                        self.finish_at(&session.root, text_error(message)),
+                        extra_stale_note,
                     );
-                    ranked.push((key, idx));
                 }
-            };
-            if exact_only {
-                // Exact names only: O(1) map lookup instead of a full scan.
-                for &idx in names.by_lower(&needle) {
-                    consider(idx as usize, 0);
+                // `*` + path_filter: file outline (file paths in query are rejected above).
+                if let Some(target) =
+                    symbol_outline::outline_target(&index, &params.query, params.path_filter.as_deref())
+                {
+                    return match target {
+                        Ok(target) => {
+                            if !repaired_once && index.has_file_stamps() {
+                                let paths: Vec<&RelPath> = match &target {
+                                    symbol_outline::OutlineTarget::File { id, .. } => {
+                                        index.file(*id).map(|f| &f.path).into_iter().collect()
+                                    }
+                                    symbol_outline::OutlineTarget::Files(ids) => ids
+                                        .iter()
+                                        .filter_map(|&id| index.file(id).map(|f| &f.path))
+                                        .collect(),
+                                };
+                                match repair_stale_indexed_paths(session, &index, &paths) {
+                                    StaleDiskRepair::Clean => {}
+                                    StaleDiskRepair::Repaired => {
+                                        repaired_once = true;
+                                        if let Some(fresh) = session.snapshot_ready() {
+                                            index = fresh;
+                                            continue;
+                                        }
+                                        extra_stale_note =
+                                            Some(astrolabe_core::freshness::staleness_note(1));
+                                    }
+                                    StaleDiskRepair::Degraded(note) => {
+                                        extra_stale_note = Some(note);
+                                    }
+                                }
+                            }
+                            finish_with_note(
+                                self.find_symbol_outline(&session.root, &index, &params, kind, target),
+                                extra_stale_note,
+                            )
+                        }
+                        Err(message) => finish_with_note(
+                            self.finish_at(&session.root, text_error(message)),
+                            extra_stale_note,
+                        ),
+                    };
                 }
-            } else {
-                for (lower, group) in names.name_path.names().expect("name table").named_groups() {
-                    if let Some(tier) = name_match_tier(lower, &needle) {
-                        for &idx in group {
-                            consider(idx as usize, tier);
+                let normalized = normalize_symbol_query(&params.query);
+                // "Class/method"（及 Type.method / A::b / pkg.Func）路径查询走层级
+                // 匹配器（Serena NamePathMatcher 对应物）。
+                // A symbol literally named `a::b` / `a.b` (shell `bats::on_failure`,
+                // Ruby `self.x`) wins over the hierarchical path reading.
+                let literal = params.query.trim();
+                let literal_hit = normalized.query != literal
+                    && !literal.contains('/')
+                    && index.names().has_exact(&index.graph().symbols, literal);
+                if normalized.query.contains('/') && !literal_hit {
+                    let mut path_params = params.clone();
+                    path_params.query = normalized.query;
+                    match self.find_symbol_by_path(
+                        session,
+                        &index,
+                        &path_params,
+                        normalized.ignored.as_deref(),
+                        !repaired_once,
+                    ) {
+                        FindByPathOutcome::RetryWithFreshIndex => {
+                            repaired_once = true;
+                            if let Some(fresh) = session.snapshot_ready() {
+                                index = fresh;
+                                continue;
+                            }
+                            let fallback = match self.find_symbol_by_path(
+                                session,
+                                &index,
+                                &path_params,
+                                normalized.ignored.as_deref(),
+                                false,
+                            ) {
+                                FindByPathOutcome::Done(result, degraded) => finish_with_note(
+                                    result,
+                                    degraded
+                                        .or(extra_stale_note)
+                                        .or_else(|| Some(astrolabe_core::freshness::staleness_note(1))),
+                                ),
+                                FindByPathOutcome::RetryWithFreshIndex => {
+                                    unreachable!("allow_disk_repair=false cannot request retry")
+                                }
+                            };
+                            return fallback;
+                        }
+                        FindByPathOutcome::Done(result, degraded) => {
+                            return finish_with_note(result, degraded.or(extra_stale_note));
                         }
                     }
                 }
-            }
-            ranked.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-            // An exact name exists: list it, count the prefix/substring rest
-            // in one line (`ld` → 1 row, not 26) unless substring=true.
-            let exact_count = ranked.iter().take_while(|(k, _)| k.0 == 0).count();
-            let folded: Vec<usize> =
-                if params.substring.is_none() && exact_count > 0 && exact_count < ranked.len() {
-                    ranked
-                        .split_off(exact_count)
-                        .into_iter()
-                        .map(|(_, i)| i)
-                        .collect()
+                let needle = if literal_hit {
+                    literal.to_lowercase()
                 } else {
-                    Vec::new()
+                    normalized.query.to_lowercase()
                 };
-            let hits: Vec<(String, usize)> = ranked
-                .into_iter()
-                .map(|(_, idx)| {
+                // 命中对先收集 (锚点行, symbol 下标)，与展示列表同一排序源——
+                // include_body 只对"用户实际看到的" kept 前几个附体（审查 major：
+                // 原实现按 graph 构建序取前 5，可能对应被 budget 裁掉的符号）。
+                // 排序：精确名 > 前缀 > 子串，同档再按锚点行——避免真正的定义
+                // 因按路径排序排在后面而被 budget 截掉。
+                let exact_only = params.substring == Some(false);
+                // The query as typed (case kept): an exact-case name ranks first.
+                let typed = if literal_hit {
+                    literal
+                } else {
+                    normalized.query.as_str()
+                };
+                // 排序键：(档, 大小写不同, 类型优先, 测试路径靠后, exported 优先,
+                // path, start_line)；末位 idx 保证全序。
+                type RankKey<'a> = (u8, bool, u8, bool, bool, &'a str, u32);
+                let names = index.names();
+                let symbols = &index.graph().symbols;
+                let mut ranked: Vec<(RankKey, usize)> = Vec::new();
+                let mut test_path_cache: HashMap<FileId, bool> = HashMap::new();
+                let mut consider = |idx: usize, tier: u8| {
                     let symbol = &symbols[idx];
-                    let path = &index
-                        .file(symbol.file)
-                        .expect("ranked symbol has a file")
-                        .path;
-                    (symbol_line(symbol, path), idx)
-                })
-                .collect();
-            // One exact hit → later find_refs can omit path.
-            self.remember_if_unique_symbol_hit(&session.root, typed, index, &hits);
-            let total = hits.len();
-            let offset = params.offset.min(total);
-            let mut body = if self.once("find_symbol.confidence") {
-                "confidence: syntactic (symbol-name match)\n".to_string()
-            } else {
-                "confidence: syntactic\n".to_string()
-            };
-            let generation = index.generation();
-            if let Some(note) = self.symbol_page_drift_note(&params, generation) {
-                body.push_str(&note);
-            }
-            if let Some(ignored) = &normalized.ignored {
-                body.push_str(&format!("Note: ignored keywords in the query: {ignored}\n"));
-            }
-            let folded_note = search_shape::folded_note(symbols, &folded, typed);
-            // Go interfaces among the hits: their implementing types (implicit
-            // satisfaction is invisible to a name search). Budget is reserved
-            // up front so a truncated page still carries the line.
-            let implementors = search_shape::implementors_block(
-                index,
-                hits[offset..].iter().map(|(_, idx)| *idx),
-                params.budget_tokens / 3,
-            );
-            // 头部与状态行也计入预算：按"最长的截断态状态行"预留。
-            let reserve = estimate_tokens(&body)
-                + estimate_tokens(&folded_note)
-                + estimate_tokens(&implementors)
-                + estimate_tokens(&render_search_page_status(
+                    if kind.is_some_and(|k| symbol.kind != k) {
+                        return;
+                    }
+                    if let Some(file) = index.file(symbol.file) {
+                        if !query_scope::allows(file.path.as_str()) {
+                            return;
+                        }
+                        if params
+                            .path_filter
+                            .as_deref()
+                            .is_some_and(|f| !file.path.as_str().contains(f))
+                        {
+                            return;
+                        }
+                        let is_test = *test_path_cache
+                            .entry(symbol.file)
+                            .or_insert_with(|| is_test_path(file.path.as_str()));
+                        let key = (
+                            tier,
+                            !symbol.name.contains(typed),
+                            search_shape::kind_rank(symbol.kind),
+                            is_test,
+                            !symbol.exported,
+                            file.path.as_str(),
+                            symbol.start_line,
+                        );
+                        ranked.push((key, idx));
+                    }
+                };
+                if exact_only {
+                    // Exact names only: O(1) map lookup instead of a full scan.
+                    for &idx in names.by_lower(&needle) {
+                        consider(idx as usize, 0);
+                    }
+                } else {
+                    for (lower, group) in names.name_path.names().expect("name table").named_groups() {
+                        if let Some(tier) = name_match_tier(lower, &needle) {
+                            for &idx in group {
+                                consider(idx as usize, tier);
+                            }
+                        }
+                    }
+                }
+                ranked.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+                // An exact name exists: list it, count the prefix/substring rest
+                // in one line (`ld` → 1 row, not 26) unless substring=true.
+                let exact_count = ranked.iter().take_while(|(k, _)| k.0 == 0).count();
+                let folded: Vec<usize> =
+                    if params.substring.is_none() && exact_count > 0 && exact_count < ranked.len() {
+                        ranked
+                            .split_off(exact_count)
+                            .into_iter()
+                            .map(|(_, i)| i)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let hits: Vec<(String, usize)> = ranked
+                    .into_iter()
+                    .map(|(_, idx)| {
+                        let symbol = &symbols[idx];
+                        let path = &index
+                            .file(symbol.file)
+                            .expect("ranked symbol has a file")
+                            .path;
+                        (symbol_line(symbol, path), idx)
+                    })
+                    .collect();
+                // Backstop for sub-second post-edit queries arriving before native
+                // FS events (e.g. macOS FSEvents coalescing): stat hit files (O(1)
+                // on positive hits) or scoped candidates on zero hits.
+                if !repaired_once && index.has_file_stamps() {
+                    let check_paths = symbol_freshness_candidates(
+                        &index,
+                        &hits,
+                        params.path_filter.as_deref(),
+                    );
+                    match repair_stale_indexed_paths(session, &index, &check_paths) {
+                        StaleDiskRepair::Clean => {}
+                        StaleDiskRepair::Repaired => {
+                            repaired_once = true;
+                            if let Some(fresh) = session.snapshot_ready() {
+                                index = fresh;
+                                continue;
+                            }
+                            extra_stale_note = Some(astrolabe_core::freshness::staleness_note(1));
+                        }
+                        StaleDiskRepair::Degraded(note) => {
+                            extra_stale_note = Some(note);
+                        }
+                    }
+                }
+                // One exact hit → later find_refs can omit path.
+                self.remember_if_unique_symbol_hit(&session.root, typed, &index, &hits);
+                let total = hits.len();
+                let offset = params.offset.min(total);
+                let mut body = if self.once("find_symbol.confidence") {
+                    "confidence: syntactic (symbol-name match)\n".to_string()
+                } else {
+                    "confidence: syntactic\n".to_string()
+                };
+                let generation = index.generation();
+                if let Some(note) = self.symbol_page_drift_note(&params, generation) {
+                    body.push_str(&note);
+                }
+                if let Some(ignored) = &normalized.ignored {
+                    body.push_str(&format!("Note: ignored keywords in the query: {ignored}\n"));
+                }
+                let folded_note = search_shape::folded_note(symbols, &folded, typed);
+                // Go interfaces among the hits: their implementing types (implicit
+                // satisfaction is invisible to a name search). Budget is reserved
+                // up front so a truncated page still carries the line.
+                let implementors = search_shape::implementors_block(
+                    &index,
+                    hits[offset..].iter().map(|(_, idx)| *idx),
+                    params.budget_tokens / 3,
+                );
+                // 头部与状态行也计入预算：按"最长的截断态状态行"预留。
+                let reserve = estimate_tokens(&body)
+                    + estimate_tokens(&folded_note)
+                    + estimate_tokens(&implementors)
+                    + estimate_tokens(&render_search_page_status(
+                        total,
+                        offset,
+                        total - offset,
+                        1,
+                        params.budget_tokens,
+                        params.offset,
+                    ));
+                let limit = params.budget_tokens.saturating_sub(reserve);
+                let (kept, omitted) = if params.depth > 0 {
+                    symbol_outline::paged_lines_with_children(
+                        &index,
+                        &hits,
+                        offset,
+                        params.depth,
+                        limit,
+                    )
+                } else {
+                    paged_symbol_lines(&index, &hits, offset, limit)
+                };
+                let kept_count = kept.len();
+                let truncated = omitted > 0;
+                // 一条都放不下时 next_offset 不能等于当前 offset（自动翻页会死循环）。
+                let next_offset = (truncated && kept_count > 0).then_some(offset + kept_count);
+                let narrow = truncated
+                    .then(|| {
+                        search_shape::suggest_symbol_filter(&index, &hits[offset + kept_count..])
+                    })
+                    .flatten();
+                body.push_str(&render_search_page_status_narrow(
                     total,
                     offset,
-                    total - offset,
-                    1,
+                    kept_count,
+                    omitted,
                     params.budget_tokens,
                     params.offset,
+                    narrow.as_deref(),
                 ));
-            let limit = params.budget_tokens.saturating_sub(reserve);
-            let (kept, omitted) = if params.depth > 0 {
-                symbol_outline::paged_lines_with_children(index, &hits, offset, params.depth, limit)
-            } else {
-                paged_symbol_lines(index, &hits, offset, limit)
-            };
-            let kept_count = kept.len();
-            let truncated = omitted > 0;
-            // 一条都放不下时 next_offset 不能等于当前 offset（自动翻页会死循环）。
-            let next_offset = (truncated && kept_count > 0).then_some(offset + kept_count);
-            let narrow = truncated
-                .then(|| search_shape::suggest_symbol_filter(index, &hits[offset + kept_count..]))
-                .flatten();
-            body.push_str(&render_search_page_status_narrow(
-                total,
-                offset,
-                kept_count,
-                omitted,
-                params.budget_tokens,
-                params.offset,
-                narrow.as_deref(),
-            ));
-            for line in &kept {
-                body.push_str(line);
-                body.push('\n');
-            }
-            body.push_str(&implementors);
-            body.push_str(&folded_note);
-            // 零命中时显式声明（对齐 find_refs 空结果约定），并跳过
-            // include_body 附加，避免误导性的"无可提取的符号体"。
-            if hits.is_empty() {
-                body.push_str("(no matching symbols)\n");
-                if let Some(filter) = params.path_filter.as_deref() {
-                    body.push_str(&search_shape::symbol_hits_outside_filter(
-                        index, &needle, kind, filter,
-                    ));
+                for line in &kept {
+                    body.push_str(line);
+                    body.push('\n');
                 }
-                let left = params.budget_tokens.saturating_sub(estimate_tokens(&body));
-                match symbol_outline::word_fallback_block(
-                    index,
-                    &normalized.query,
-                    kind,
-                    params.path_filter.as_deref(),
-                    left,
-                ) {
-                    Some(block) => body.push_str(&block),
-                    None => body.push_str(&symbol_suggestions(index, &needle)),
+                body.push_str(&implementors);
+                body.push_str(&folded_note);
+                // 零命中时显式声明（对齐 find_refs 空结果约定），并跳过
+                // include_body 附加，避免误导性的"无可提取的符号体"。
+                if hits.is_empty() {
+                    body.push_str("(no matching symbols)\n");
+                    if let Some(filter) = params.path_filter.as_deref() {
+                        body.push_str(&search_shape::symbol_hits_outside_filter(
+                            &index, &needle, kind, filter,
+                        ));
+                    }
+                    let left = params.budget_tokens.saturating_sub(estimate_tokens(&body));
+                    match symbol_outline::word_fallback_block(
+                        &index,
+                        &normalized.query,
+                        kind,
+                        params.path_filter.as_deref(),
+                        left,
+                    ) {
+                        Some(block) => body.push_str(&block),
+                        None => body.push_str(&symbol_suggestions(&index, &needle)),
+                    }
+                    let unindexed = index.unindexed_code_exts(None);
+                    if let Some(hint) = format_find_symbol_unindexed_hint(&unindexed) {
+                        body.push_str(&hint);
+                    }
                 }
-                let unindexed = index.unindexed_code_exts(None);
-                if let Some(hint) = format_find_symbol_unindexed_hint(&unindexed) {
-                    body.push_str(&hint);
+                if params.include_body && !hits.is_empty() {
+                    let page = &hits[offset..];
+                    let kept = &page[..kept_count.min(page.len())];
+                    self.attach_include_bodies(
+                        &session.root,
+                        &index,
+                        &mut body,
+                        kept,
+                        params.budget_tokens,
+                        params.dedup,
+                    );
                 }
-            }
-            if params.include_body && !hits.is_empty() {
-                let page = &hits[offset..];
-                let kept = &page[..kept_count.min(page.len())];
-                self.attach_include_bodies(
-                    &session.root,
-                    index,
-                    &mut body,
-                    kept,
-                    params.budget_tokens,
-                    params.dedup,
+                return finish_with_note(
+                    self.result_on(
+                        &session.root,
+                        "find_symbol",
+                        body,
+                        json!({
+                            "confidence": "syntactic",
+                            "generation": generation,
+                            "matches": total, "total": total, "offset": offset, "next_offset": next_offset,
+                            "shown": kept_count,
+                            "omitted": omitted,
+                            "truncated": truncated,
+                            "budget_tokens": params.budget_tokens
+                        }),
+                        Some(params.budget_tokens),
+                    ),
+                    extra_stale_note,
                 );
             }
-            self.result_on(
-                &session.root,
-                "find_symbol",
-                body,
-                json!({
-                    "confidence": "syntactic",
-                    "generation": generation,
-                    "matches": total, "total": total, "offset": offset, "next_offset": next_offset,
-                    "shown": kept_count,
-                    "omitted": omitted,
-                    "truncated": truncated,
-                    "budget_tokens": params.budget_tokens
-                }),
-                Some(params.budget_tokens),
-            )
         })
     }
 
@@ -6383,12 +6595,18 @@ impl AstrolabeServer {
                 let mut unlexed: BTreeSet<String> = BTreeSet::new();
                 struct FileScan {
                     hits: Vec<SearchHit>,
+                    hit_count: usize,
                     cache_hit: bool,
                     skipped: usize,
                     unlexed: Option<String>,
                     /// Lines matching only when case is ignored (smart case).
                     variants: Vec<SearchHit>,
                 }
+                // Whole-buffer multi-line prefilter for `regex=true`: avoids
+                // paying regex startup/pool overhead on every non-matching line.
+                let regex_scanner = params
+                    .regex
+                    .then(|| crate::line_scan::LineScanner::new(&params.query, !sensitive));
                 // Per-file scan: pure (no shared mutable state), so files are
                 // scanned in parallel; results come back in graph order, which
                 // keeps the output identical to a sequential scan.
@@ -6404,6 +6622,7 @@ impl AstrolabeServer {
                     // Search and comment filtering both borrow the cached source text.
                     let mut out = FileScan {
                         hits: Vec::new(),
+                        hit_count: 0,
                         cache_hit,
                         skipped: 0,
                         unlexed: None,
@@ -6411,25 +6630,7 @@ impl AstrolabeServer {
                     };
                     // Lazy: the mask is only computed once a line matches.
                     let mut mask: Option<Option<Vec<Vec<bool>>>> = None;
-                    // Literal matches cannot span lines (newline queries were
-                    // rejected above). Prefilter against the shared text once,
-                    // avoiding regex startup/pool contention on every line.
-                    // Regex queries retain exact per-line anchor semantics.
-                    let candidate_matcher = variant_matcher.as_ref().unwrap_or(&matcher);
-                    let mut buffer_matches = (!params.regex)
-                        .then(|| candidate_matcher.find_iter(lines.as_text()).peekable());
-                    let base = lines.as_text().as_ptr() as usize;
-                    for (line_no, line) in lines.iter().enumerate() {
-                        if let Some(candidates) = &mut buffer_matches {
-                            let start = line.as_ptr() as usize - base;
-                            let end = start + line.len();
-                            while candidates.peek().is_some_and(|hit| hit.end() <= start) {
-                                candidates.next();
-                            }
-                            if candidates.peek().is_none_or(|hit| hit.start() >= end) {
-                                continue;
-                            }
-                        }
+                    let mut process_line = |line_no: usize, line: &str| {
                         if !matcher.is_match(line) {
                             if variant_matcher.as_ref().is_some_and(|v| v.is_match(line)) {
                                 let text = if out.variants.is_empty() {
@@ -6444,12 +6645,16 @@ impl AstrolabeServer {
                                     text_only: false,
                                 });
                             }
-                            continue;
+                            return;
                         }
                         if params.skip_comments {
                             let mask = mask.get_or_insert_with(|| {
                                 if crate::code_mask::has_lexer(path) {
-                                    crate::code_mask::code_mask(path, &lines.borrowed_lines(), strings_are_code)
+                                    crate::code_mask::code_mask(
+                                        path,
+                                        &lines.borrowed_lines(),
+                                        strings_are_code,
+                                    )
                                 } else {
                                     None
                                 }
@@ -6460,11 +6665,15 @@ impl AstrolabeServer {
                                     .any(|m| mask[line_no].get(m.start()).copied().unwrap_or(true));
                                 if !real {
                                     out.skipped += 1;
-                                    continue;
+                                    return;
                                 }
                             } else {
                                 out.unlexed = Some(crate::code_mask::type_label(path));
                             }
+                        }
+                        if counting {
+                            out.hit_count += 1;
+                            return;
                         }
                         // P0:超长行先做单行安全切片(Unicode 边界安全)，
                         // 单条 match 不会把 budget 一口气吃光，也不会在
@@ -6472,13 +6681,31 @@ impl AstrolabeServer {
                         out.hits.push(SearchHit {
                             path: path.to_string(),
                             line: line_no + 1,
-                            text: if counting {
-                                String::new()
-                            } else {
-                                clip_match_line(line, &params.query, Some(&matcher))
-                            },
+                            text: clip_match_line(line, &params.query, Some(&matcher)),
                             text_only: false,
                         });
+                    };
+                    if let Some(scanner) = &regex_scanner {
+                        scanner.scan_cached_lines(&lines, process_line);
+                    } else {
+                        // Literal matches cannot span lines (newline queries were
+                        // rejected above). Prefilter against the shared text once,
+                        // avoiding regex startup/pool contention on every line.
+                        let candidate_matcher = variant_matcher.as_ref().unwrap_or(&matcher);
+                        let mut buffer_matches =
+                            candidate_matcher.find_iter(lines.as_text()).peekable();
+                        let base = lines.as_text().as_ptr() as usize;
+                        for (line_no, line) in lines.iter().enumerate() {
+                            let start = line.as_ptr() as usize - base;
+                            let end = start + line.len();
+                            while buffer_matches.peek().is_some_and(|hit| hit.end() <= start) {
+                                buffer_matches.next();
+                            }
+                            if buffer_matches.peek().is_none_or(|hit| hit.start() >= end) {
+                                continue;
+                            }
+                            process_line(line_no, line);
+                        }
                     }
                     Some(out)
                 };
@@ -6496,11 +6723,15 @@ impl AstrolabeServer {
                             && query_scope::allows(path) && included(path)
                     })
                     .collect();
+                let mut file_counts: Vec<(&str, usize)> = Vec::new();
                 {
                     use rayon::prelude::*;
-                    let scanned: Vec<Option<FileScan>> =
-                        candidates.par_iter().map(|path| scan_file(path)).collect();
-                    for scan in scanned.into_iter().flatten() {
+                    let scanned: Vec<(&str, Option<FileScan>)> = candidates
+                        .par_iter()
+                        .map(|&path| (path, scan_file(path)))
+                        .collect();
+                    for (path, scan) in scanned {
+                        let Some(scan) = scan else { continue };
                         variants.extend(scan.variants);
                         if scan.cache_hit {
                             hits += 1;
@@ -6509,7 +6740,13 @@ impl AstrolabeServer {
                         }
                         skipped += scan.skipped;
                         unlexed.extend(scan.unlexed);
-                        matches.extend(scan.hits);
+                        if counting {
+                            if scan.hit_count > 0 {
+                                file_counts.push((path, scan.hit_count));
+                            }
+                        } else {
+                            matches.extend(scan.hits);
+                        }
                     }
                 }
                 // 非索引文本文件(md/sql/yaml/json/xml/gradle/kt/模板…)也搜，
@@ -6564,17 +6801,19 @@ impl AstrolabeServer {
                                 unlexed.insert(crate::code_mask::type_label(rels[idx]));
                             }
                         }
-                        for hit in file_hits {
-                            matches.push(SearchHit {
-                                path: rels[idx].to_string(),
-                                line: hit.line as usize,
-                                text: if counting {
-                                    String::new()
-                                } else {
-                                    clip_match_line(&hit.text, &params.query, Some(&matcher))
-                                },
-                                text_only: true,
-                            });
+                        if counting {
+                            if !file_hits.is_empty() {
+                                file_counts.push((rels[idx], file_hits.len()));
+                            }
+                        } else {
+                            for hit in file_hits {
+                                matches.push(SearchHit {
+                                    path: rels[idx].to_string(),
+                                    line: hit.line as usize,
+                                    text: clip_match_line(&hit.text, &params.query, Some(&matcher)),
+                                    text_only: true,
+                                });
+                            }
                         }
                     }
                 }
@@ -6593,6 +6832,47 @@ impl AstrolabeServer {
                 } else {
                     String::new()
                 };
+                session.cache_hits.fetch_add(hits, Ordering::Relaxed);
+                session.cache_misses.fetch_add(misses, Ordering::Relaxed);
+                tracing::debug!(
+                    hits,
+                    misses,
+                    weighted_size = session.file_cache.weighted_size(),
+                    budget_bytes = session.cache_budget_bytes,
+                    "search_code file cache"
+                );
+                if counting {
+                    if search_call.is_none() {
+                        let _ = self.next_call();
+                    }
+                    let count_total: usize = file_counts.iter().map(|(_, n)| *n).sum();
+                    let count_files = file_counts.len();
+                    let body = format!(
+                        "{conf}{}{}",
+                        render_search_mode_header(params.regex, &params.query, regex_downgraded),
+                        render_file_counts(
+                            &file_counts,
+                            params.aggregate.as_deref(),
+                            params.offset,
+                            true,
+                        ),
+                    ) + &variant_note
+                        + &skip_note;
+                    return self.result_on(
+                        &session.root,
+                        "search_code",
+                        body,
+                        json!({
+                            "confidence": "exact",
+                            "counts_only": true,
+                            "total": count_total,
+                            "files": count_files,
+                            "complete": true,
+                            "budget_tokens": params.budget_tokens,
+                        }),
+                        Some(params.budget_tokens),
+                    );
+                }
                 let data_note = if params.regex {
                     String::new()
                 } else {
@@ -6610,15 +6890,6 @@ impl AstrolabeServer {
                         ))
                         .unwrap_or_default()
                 };
-                session.cache_hits.fetch_add(hits, Ordering::Relaxed);
-                session.cache_misses.fetch_add(misses, Ordering::Relaxed);
-                tracing::debug!(
-                    hits,
-                    misses,
-                    weighted_size = session.file_cache.weighted_size(),
-                    budget_bytes = session.cache_budget_bytes,
-                    "search_code file cache"
-                );
                 // 头部(confidence/mode/截断状态)约 35 tokens 的固定开销先
                 // 扣除，保证整个 body 不会在阈值边界处溢出.
                 let clamped_budget = clamp_budget(params.budget_tokens);
@@ -6630,36 +6901,6 @@ impl AstrolabeServer {
                         let digest = search_digest(index, &matches);
                         self.digest_put(key.clone(), digest);
                     }
-                }
-                if counting {
-                    if search_call.is_none() {
-                        let _ = self.next_call();
-                    }
-                    let body = format!(
-                        "{conf}{}{}",
-                        render_search_mode_header(params.regex, &params.query, regex_downgraded),
-                        render_search_counts(
-                            &matches,
-                            params.aggregate.as_deref(),
-                            params.offset,
-                            true,
-                        ),
-                    ) + &variant_note
-                        + &skip_note;
-                    return self.result_on(
-                        &session.root,
-                        "search_code",
-                        body,
-                        json!({
-                            "confidence": "exact",
-                            "counts_only": true,
-                            "total": total,
-                            "files": matches.iter().map(|m| m.path.as_str()).collect::<BTreeSet<_>>().len(),
-                            "complete": true,
-                            "budget_tokens": params.budget_tokens,
-                        }),
-                        Some(params.budget_tokens),
-                    );
                 }
                 let auto_group = params.group.is_none()
                     && params.context_lines.is_none()
@@ -7145,16 +7386,23 @@ impl AstrolabeServer {
     /// 与名称匹配分支一致地支持 include_body(kept → top5 → symbol_body/truncate).
     fn find_symbol_by_path(
         &self,
-        root: &Path,
+        session: &Arc<RootSession>,
         index: &RepoIndex,
         params: &QueryParams,
         ignored: Option<&str>,
-    ) -> CallToolResult {
+        allow_disk_repair: bool,
+    ) -> FindByPathOutcome {
+        let root = &session.root;
         let kind = match params.kind.as_deref() {
             None => None,
             Some(name) => match kind_from_name(name) {
                 Ok(kind) => Some(kind),
-                Err(message) => return self.finish_at(root, text_error(message)),
+                Err(message) => {
+                    return FindByPathOutcome::Done(
+                        self.finish_at(root, text_error(message)),
+                        None,
+                    );
+                }
             },
         };
         let symbols = &index.graph().symbols;
@@ -7249,6 +7497,16 @@ impl AstrolabeServer {
             .find(|seg| !seg.is_empty())
             .unwrap_or_default();
         hits.sort_by_key(|(_, idx)| symbols[*idx].name != last_segment);
+        let mut degraded_note = None;
+        if allow_disk_repair && index.has_file_stamps() {
+            let check_paths =
+                symbol_freshness_candidates(index, &hits, params.path_filter.as_deref());
+            match repair_stale_indexed_paths(session, index, &check_paths) {
+                StaleDiskRepair::Clean => {}
+                StaleDiskRepair::Repaired => return FindByPathOutcome::RetryWithFreshIndex,
+                StaleDiskRepair::Degraded(note) => degraded_note = Some(note),
+            }
+        }
         // Path query that resolves to one leaf: same inherit as name search.
         self.remember_if_unique_symbol_hit(root, last_segment, index, &hits);
         let total = hits.len();
@@ -7348,21 +7606,24 @@ impl AstrolabeServer {
                 params.dedup,
             );
         }
-        self.result_on(
-            root,
-            "find_symbol",
-            body,
-            json!({
-                "confidence": "syntactic",
-                "generation": generation,
-                "matches": total, "total": total, "offset": offset, "next_offset": next_offset,
-                "shown": kept_count,
-                "omitted": omitted,
-                "truncated": truncated,
-                "path_query": true,
-                "budget_tokens": params.budget_tokens
-            }),
-            Some(params.budget_tokens),
+        FindByPathOutcome::Done(
+            self.result_on(
+                root,
+                "find_symbol",
+                body,
+                json!({
+                    "confidence": "syntactic",
+                    "generation": generation,
+                    "matches": total, "total": total, "offset": offset, "next_offset": next_offset,
+                    "shown": kept_count,
+                    "omitted": omitted,
+                    "truncated": truncated,
+                    "path_query": true,
+                    "budget_tokens": params.budget_tokens
+                }),
+                Some(params.budget_tokens),
+            ),
+            degraded_note,
         )
     }
 
@@ -12662,6 +12923,195 @@ mod tests {
             "inline Repair must update the graph, got {text}"
         );
         server.stop_watching();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_symbol_sees_immediate_edit_without_waiting_for_watcher() {
+        let dir = unique_temp_dir();
+        std::fs::write(dir.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        let mut server =
+            AstrolabeServer::new_with_knobs(dir.clone(), test_knobs(), 8 * 1024 * 1024);
+        server.set_structured_output(false);
+        server.start_indexing();
+        wait_ready(&server, Duration::from_secs(20));
+
+        // Zero sleep after writing: even if native FS events have not arrived yet,
+        // both zero-hit (newly added symbol) and positive-hit (renamed/edited symbol
+        // or outline) queries must observe the on-disk edit immediately.
+        std::fs::write(
+            dir.join("a.py"),
+            "def alpha_updated(x, y):\n    return x + y\n\ndef brand_new_sym():\n    return 99\n",
+        )
+        .unwrap();
+
+        let new_sym = first_text(server.find_symbol(Parameters(QueryParams {
+            root: None,
+            index_root: None,
+            query: "brand_new_sym".into(),
+            include_body: true,
+            substring: None,
+            path_filter: None,
+            kind: None,
+            depth: 0,
+            budget_tokens: 500,
+            offset: 0,
+            dedup: Some(false),
+            agent_id: None,
+        })));
+        assert!(
+            new_sym.contains("brand_new_sym") && new_sym.contains("return 99"),
+            "zero-hit backstop must find immediately added symbol: {new_sym}"
+        );
+
+        // Immediately overwrite again with zero sleep and query outline + old symbol.
+        std::fs::write(dir.join("a.py"), "def alpha_final():\n    return 7\n").unwrap();
+        let outline = first_text(server.find_symbol(Parameters(QueryParams {
+            root: None,
+            index_root: None,
+            query: "*".into(),
+            include_body: false,
+            substring: None,
+            path_filter: Some("a.py".into()),
+            kind: None,
+            depth: 0,
+            budget_tokens: 500,
+            offset: 0,
+            dedup: Some(false),
+            agent_id: None,
+        })));
+        assert!(
+            outline.contains("alpha_final") && !outline.contains("brand_new_sym"),
+            "outline backstop must reflect immediate rewrite: {outline}"
+        );
+
+        // Immediately delete the file with zero sleep and query old symbol:
+        // positive-hit backstop must remove it and return 0 matches.
+        std::fs::remove_file(dir.join("a.py")).unwrap();
+        let after_delete = first_text(server.find_symbol(Parameters(QueryParams {
+            root: None,
+            index_root: None,
+            query: "alpha_final".into(),
+            include_body: false,
+            substring: None,
+            path_filter: None,
+            kind: None,
+            depth: 0,
+            budget_tokens: 500,
+            offset: 0,
+            dedup: Some(false),
+            agent_id: None,
+        })));
+        assert!(
+            after_delete.contains("(no matching symbols)"),
+            "positive-hit backstop must drop deleted file immediately: {after_delete}"
+        );
+
+        server.stop_watching();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_file_counts_matches_render_search_counts_and_regex_aggregate() {
+        let hits = vec![
+            SearchHit {
+                path: "src/a.rs".into(),
+                line: 1,
+                text: String::new(),
+                text_only: false,
+            },
+            SearchHit {
+                path: "src/a.rs".into(),
+                line: 5,
+                text: String::new(),
+                text_only: false,
+            },
+            SearchHit {
+                path: "src/sub/b.rs".into(),
+                line: 2,
+                text: String::new(),
+                text_only: false,
+            },
+            SearchHit {
+                path: "README.md".into(),
+                line: 9,
+                text: String::new(),
+                text_only: true,
+            },
+        ];
+        // Include a duplicate path entry and a zero-count entry to prove
+        // deduplication and zero-skip parity with `render_search_counts`.
+        let file_counts = vec![
+            ("src/a.rs", 1),
+            ("src/a.rs", 1),
+            ("src/empty.rs", 0),
+            ("src/sub/b.rs", 1),
+            ("README.md", 1),
+        ];
+        for agg in [None, Some("file"), Some("dir"), Some("top")] {
+            for complete in [true, false] {
+                for offset in [0, 1] {
+                    assert_eq!(
+                        render_file_counts(&file_counts, agg, offset, complete),
+                        render_search_counts(&hits, agg, offset, complete),
+                        "mismatch for agg={agg:?} complete={complete} offset={offset}"
+                    );
+                }
+            }
+        }
+
+        // End-to-end check: regex=true + aggregate="file" + skip_comments on a
+        // real server, plus parallel search_while_building with aggregate + skip_comments.
+        let dir = unique_temp_dir();
+        std::fs::write(
+            dir.join("lib.rs"),
+            "// comment_hit\npub fn alpha_one() {}\npub fn alpha_two() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.md"), "alpha_doc\n").unwrap();
+
+        let mk_params = || SearchParams {
+            root: None,
+            index_root: None,
+            query: r"alpha_\w+|comment_hit".into(),
+            regex: true,
+            path_filter: None,
+            case_sensitive: None,
+            budget_tokens: 1500,
+            offset: 0,
+            context_lines: None,
+            page: false,
+            group: None,
+            dedup: Some(false),
+            agent_id: None,
+            aggregate: Some("file".into()),
+            exclude: None,
+            glob: None,
+            count_only: false,
+            skip_comments: true,
+        };
+
+        let mut building_srv = AstrolabeServer::new(dir.clone());
+        building_srv.set_structured_output(false);
+        let bld_agg = first_text(building_srv.search_code(Parameters(mk_params())));
+        assert!(
+            bld_agg.contains("total 2 hit lines / 1 files")
+                && bld_agg.contains("lib.rs")
+                && bld_agg.contains("skipped 2"),
+            "search_while_building regex+aggregate+skip_comments mismatch: {bld_agg}"
+        );
+
+        let mut ready_srv = AstrolabeServer::new_with_cache_budget(dir.clone(), 8 << 20);
+        let idx = crate::index::build(&dir).expect("index");
+        *ready_srv.primary.state.write().unwrap() = IndexState::Ready(Arc::new(idx));
+        ready_srv.set_structured_output(false);
+        let ready_agg = first_text(ready_srv.search_code(Parameters(mk_params())));
+        assert!(
+            ready_agg.contains("total 2 hit lines / 1 files")
+                && ready_agg.contains("lib.rs")
+                && ready_agg.contains("skipped 2"),
+            "ready regex+aggregate+skip_comments mismatch: {ready_agg}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

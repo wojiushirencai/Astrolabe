@@ -365,6 +365,25 @@ impl RepoIndex {
         }
     }
 
+    /// `(mtime_ns, len)` observed when `path` was last parsed into this snapshot.
+    pub(crate) fn file_stamp(&self, path: &RelPath) -> Option<(u128, u64)> {
+        match &self.inner {
+            InnerIndex::Incremental(inc) => inc.file_stamp(path),
+            #[cfg(test)]
+            InnerIndex::Static { .. } => None,
+        }
+    }
+
+    /// Whether this snapshot carries on-disk file stamps (false for static test
+    /// graphs with no backing files).
+    pub(crate) fn has_file_stamps(&self) -> bool {
+        match &self.inner {
+            InnerIndex::Incremental(inc) => inc.has_file_stamps(),
+            #[cfg(test)]
+            InnerIndex::Static { .. } => false,
+        }
+    }
+
     pub fn file(&self, id: FileId) -> Option<&CodeFile> {
         // `.rev()` above makes the first file with this id win, as `find` did.
         let pos = *self.names().file_pos.get(&id)?;
