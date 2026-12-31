@@ -111,12 +111,35 @@ pub const BUSY_IDLE_GRACE: Duration = Duration::from_secs(60 * 60);
 /// answer once it is ready. `ASTROLABE_KOTLIN_READY_WAIT_MS` overrides it.
 const SLOW_IMPORT_READY_CAP: Duration = Duration::from_secs(2);
 
-fn slow_import_ready_cap() -> Duration {
-    std::env::var("ASTROLABE_KOTLIN_READY_WAIT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+fn parse_ready_cap(raw: Option<&str>, default: Duration) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
-        .unwrap_or(SLOW_IMPORT_READY_CAP)
+        .unwrap_or(default)
+}
+
+fn slow_import_ready_cap() -> Duration {
+    parse_ready_cap(
+        std::env::var("ASTROLABE_KOTLIN_READY_WAIT_MS")
+            .ok()
+            .as_deref(),
+        SLOW_IMPORT_READY_CAP,
+    )
+}
+
+/// First-checkout wait cap for `dart language-server`, whose full-workspace
+/// analysis on large Flutter repos can take 30-120+ s. Small projects settle
+/// within 5 s and get exact results on the first call; large repos return
+/// quickly with a syntactic fallback while analysis continues in the
+/// background. `ASTROLABE_DART_READY_WAIT_MS` overrides it.
+const DART_READY_CAP: Duration = Duration::from_secs(5);
+
+fn dart_ready_cap() -> Duration {
+    parse_ready_cap(
+        std::env::var("ASTROLABE_DART_READY_WAIT_MS")
+            .ok()
+            .as_deref(),
+        DART_READY_CAP,
+    )
 }
 
 /// Steady-state RSS floor for JVM-hosted servers. kotlin-lsp ships with
@@ -138,6 +161,8 @@ fn config_for(config: &LspPoolConfig, language: Language) -> LspPoolConfig {
             c.memory_hard_limit_bytes = c.memory_hard_limit_bytes.max(JVM_MEMORY_HARD_LIMIT_BYTES);
         }
         c.ready_timeout = c.ready_timeout.min(slow_import_ready_cap());
+    } else if language == Language::Dart {
+        c.ready_timeout = c.ready_timeout.min(dart_ready_cap());
     }
     c
 }
@@ -538,6 +563,14 @@ impl LspPool {
         self.inner.is_resident(language)
     }
 
+    /// Borrow an already-running server for `language` without starting one.
+    ///
+    /// Eliminates the TOCTOU window between `is_resident()` and `acquire()` for
+    /// opportunistic callers that must never trigger a cold LSP startup.
+    pub fn try_acquire_resident(&self, language: Language) -> Option<ServerGuard> {
+        self.inner.try_acquire_resident(language)
+    }
+
     /// Forward watcher events to every resident server. Never starts one: a
     /// server that is not running will read the disk fresh when it starts.
     pub fn notify_files_changed(&self, changes: &[super::FileChange]) {
@@ -924,6 +957,28 @@ impl Inner {
             None => false,
         }
     }
+
+    fn try_acquire_resident(self: &Arc<Self>, language: Language) -> Option<ServerGuard> {
+        let slot = {
+            let slots = lock(&self.slots);
+            slots.get(&language).cloned()
+        }?;
+        let mut state = lock(&slot.state);
+        let server = state.server.clone()?;
+        state.in_flight += 1;
+        state.last_used = Instant::now();
+        let generation = state.generation;
+        drop(state);
+        Some(ServerGuard {
+            pool: Arc::downgrade(self),
+            slot,
+            server,
+            language,
+            generation,
+            first_checkout: false,
+            replacement: Mutex::new(None),
+        })
+    }
 }
 
 /// Idle reclaim waits out background work (bounded by [`BUSY_IDLE_GRACE`]);
@@ -1260,6 +1315,43 @@ impl LanguageServer for ServerGuard {
         path: &crate::types::RelPath,
     ) -> Result<Vec<super::Diagnostic>, LspError> {
         self.call(|server| server.diagnostics(path))
+    }
+
+    fn wait_push_diagnostics(
+        &self,
+        path: &crate::types::RelPath,
+        timeout: Duration,
+    ) -> Result<super::diagnostics::PushWait, LspError> {
+        // Bypass `self.call` deliberately:
+        // 1. `Ok(PushWait::NeverReceived)` must NOT reset `state.timeouts`, or
+        //    pull timeout (+1) followed by push fallback (NeverReceived -> 0)
+        //    would defeat `WEDGED_AFTER_TIMEOUTS`.
+        // 2. A crash during push wait must retire the server and report
+        //    `Crashed` directly rather than cold-restarting via
+        //    `resend_after_exit` and skipping `pull`.
+        if let Some(next) = self.current() {
+            return next.wait_push_diagnostics(path, timeout);
+        }
+        match self.server.wait_push_diagnostics(path, timeout) {
+            Ok(super::diagnostics::PushWait::Received(diags)) => {
+                let mut state = lock(&self.slot.state);
+                if state.generation == self.generation {
+                    state.timeouts = 0;
+                    if state.started_at.elapsed() > CRASH_LOOP_WINDOW {
+                        state.crashes = 0;
+                    }
+                }
+                Ok(super::diagnostics::PushWait::Received(diags))
+            }
+            Ok(super::diagnostics::PushWait::NeverReceived) => {
+                Ok(super::diagnostics::PushWait::NeverReceived)
+            }
+            Err(LspError::Crashed) => {
+                self.retire_crashed();
+                Err(LspError::Crashed)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn prepare_rename(
@@ -2065,5 +2157,172 @@ mod tests {
             memory_over_budget(&config, Some(8192), true),
             "the hard ceiling is never waived, or a runaway server takes the machine"
         );
+    }
+
+    #[test]
+    fn dart_ready_timeout_is_capped_for_first_checkout() {
+        let default_cfg = LspPoolConfig::default();
+        let dart_cfg = config_for(&default_cfg, Language::Dart);
+        assert!(
+            dart_cfg.ready_timeout <= dart_ready_cap(),
+            "Dart first checkout must not block for full 120s default: {:?}",
+            dart_cfg.ready_timeout
+        );
+        let shorter = LspPoolConfig {
+            ready_timeout: Duration::from_secs(1),
+            ..default_cfg
+        };
+        assert_eq!(
+            config_for(&shorter, Language::Dart).ready_timeout,
+            Duration::from_secs(1).min(dart_ready_cap()),
+            "cap must not lengthen a caller's shorter timeout"
+        );
+        assert_eq!(
+            parse_ready_cap(Some("2500"), DART_READY_CAP),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(parse_ready_cap(Some("0"), DART_READY_CAP), Duration::ZERO);
+        assert_eq!(
+            parse_ready_cap(Some("invalid"), DART_READY_CAP),
+            DART_READY_CAP
+        );
+        assert_eq!(parse_ready_cap(None, DART_READY_CAP), DART_READY_CAP);
+    }
+
+    #[test]
+    fn wait_push_never_received_preserves_wedged_timeout_counter() {
+        use crate::lsp::diagnostics::{query_server, FetchOptions};
+
+        struct HangingDiagServer {
+            language: Language,
+        }
+        impl LanguageServer for HangingDiagServer {
+            fn language(&self) -> Language {
+                self.language
+            }
+            fn references(&self, _: &RelPath, _: Position) -> Result<Vec<Location>, LspError> {
+                Ok(Vec::new())
+            }
+            fn definition(&self, _: &RelPath, _: Position) -> Result<Vec<Location>, LspError> {
+                Ok(Vec::new())
+            }
+            fn hover(&self, _: &RelPath, _: Position) -> Result<serde_json::Value, LspError> {
+                Ok(serde_json::Value::Null)
+            }
+            fn diagnostics(&self, _: &RelPath) -> Result<Vec<Diagnostic>, LspError> {
+                Err(LspError::Timeout(Duration::from_millis(50)))
+            }
+            fn prepare_rename(
+                &self,
+                _: &RelPath,
+                _: Position,
+                _: &str,
+            ) -> Result<WorkspaceEdit, LspError> {
+                Ok(WorkspaceEdit::default())
+            }
+            fn memory_bytes(&self) -> Option<u64> {
+                None
+            }
+            fn shutdown(&self) -> Result<(), LspError> {
+                Ok(())
+            }
+        }
+        struct HangingFactory(Arc<AtomicUsize>);
+        impl ServerFactory for HangingFactory {
+            fn start(&self, language: Language) -> Result<Box<dyn LanguageServer>, LspError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(HangingDiagServer { language }))
+            }
+        }
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let pool = LspPool::with_factory_and_config(
+            HangingFactory(Arc::clone(&starts)),
+            LspPoolConfig {
+                start_cooldown: Duration::ZERO,
+                ..quiet_config()
+            },
+        );
+        let opts = FetchOptions {
+            push_timeout: Duration::from_millis(10),
+            ..FetchOptions::default()
+        };
+        for _ in 0..WEDGED_AFTER_TIMEOUTS {
+            let guard = pool.acquire(Language::Rust).unwrap();
+            let res = query_server(Some(&guard), &dummy_path(), opts);
+            assert_eq!(res.confidence, crate::types::Confidence::Unknown);
+        }
+        assert!(
+            !pool.is_resident(Language::Rust),
+            "wedged server must be retired after {WEDGED_AFTER_TIMEOUTS} pull timeouts even when push fallback returns NeverReceived"
+        );
+        let _restarted = pool.acquire(Language::Rust).unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        pool.shutdown();
+    }
+
+    #[test]
+    fn wait_push_crash_retires_without_restarting_server() {
+        struct CrashOnPushServer(Language);
+        impl LanguageServer for CrashOnPushServer {
+            fn language(&self) -> Language {
+                self.0
+            }
+            fn references(&self, _: &RelPath, _: Position) -> Result<Vec<Location>, LspError> {
+                Ok(Vec::new())
+            }
+            fn definition(&self, _: &RelPath, _: Position) -> Result<Vec<Location>, LspError> {
+                Ok(Vec::new())
+            }
+            fn hover(&self, _: &RelPath, _: Position) -> Result<serde_json::Value, LspError> {
+                Ok(serde_json::Value::Null)
+            }
+            fn diagnostics(&self, _: &RelPath) -> Result<Vec<Diagnostic>, LspError> {
+                Err(LspError::Protocol("Method not found".into()))
+            }
+            fn wait_push_diagnostics(
+                &self,
+                _: &RelPath,
+                _: Duration,
+            ) -> Result<crate::lsp::diagnostics::PushWait, LspError> {
+                Err(LspError::Crashed)
+            }
+            fn prepare_rename(
+                &self,
+                _: &RelPath,
+                _: Position,
+                _: &str,
+            ) -> Result<WorkspaceEdit, LspError> {
+                Ok(WorkspaceEdit::default())
+            }
+            fn memory_bytes(&self) -> Option<u64> {
+                None
+            }
+            fn shutdown(&self) -> Result<(), LspError> {
+                Ok(())
+            }
+        }
+        struct CrashFactory(Arc<AtomicUsize>);
+        impl ServerFactory for CrashFactory {
+            fn start(&self, language: Language) -> Result<Box<dyn LanguageServer>, LspError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(CrashOnPushServer(language)))
+            }
+        }
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let pool =
+            LspPool::with_factory_and_config(CrashFactory(Arc::clone(&starts)), quiet_config());
+        let guard = pool.acquire(Language::Dart).unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let res = guard.wait_push_diagnostics(&dummy_path(), Duration::from_millis(50));
+        assert!(matches!(res, Err(LspError::Crashed)));
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "wait_push_diagnostics crash must not cold-restart the server"
+        );
+        assert!(!pool.is_resident(Language::Dart));
+        pool.shutdown();
     }
 }

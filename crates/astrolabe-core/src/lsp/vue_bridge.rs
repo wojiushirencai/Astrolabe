@@ -644,6 +644,28 @@ impl LanguageServer for VueBridge {
         merge_diagnostics(ts, vue)
     }
 
+    fn wait_push_diagnostics(
+        &self,
+        path: &RelPath,
+        timeout: Duration,
+    ) -> Result<super::diagnostics::PushWait, LspError> {
+        use super::diagnostics::PushWait;
+        let path_c = path.clone();
+        let (ts, vue) = self.both(
+            move |v| v.wait_push_diagnostics(&path_c, timeout),
+            |t| t.wait_push_diagnostics(path, timeout),
+        );
+        match (ts, vue) {
+            (Ok(PushWait::Received(t)), Some(PushWait::Received(v))) => {
+                Ok(PushWait::Received(merge_diagnostics(Ok(t), Some(v))?))
+            }
+            (Ok(PushWait::Received(t)), _) => Ok(PushWait::Received(t)),
+            (_, Some(PushWait::Received(v))) => Ok(PushWait::Received(v)),
+            (Ok(PushWait::NeverReceived), _) => Ok(PushWait::NeverReceived),
+            (Err(err), _) => Err(err),
+        }
+    }
+
     fn prepare_rename(
         &self,
         path: &RelPath,
