@@ -6,6 +6,64 @@ npm 已发布为 `@zlnap/astrolabe`；crates.io 尚未发布。tag 与 release �
 
 ## [Unreleased]
 
+## [0.20.0] - 2027-01-01
+
+### 中文
+
+#### 修复：LSP 推送诊断等待、Dart 就绪上限与常驻回退（Fixed，#148）
+- **推送诊断等待**：只通过推送返回诊断的语言服务器（如 `dart language-server`）在 `get_diag` 时现在会真正等待 `publishDiagnostics`。空的 `diagnostics: []` 视为服务器明确报告“无诊断”，与“从未收到推送”区分开；服务器崩溃或关闭时立即结束等待。`didChange`、`didClose`、LRU 淘汰和 watcher 文件变更会清除过期的诊断缓存。
+- **Dart 首次就绪上限**：`dart language-server` 首次检出时的就绪等待上限为 5 秒（可用 `ASTROLABE_DART_READY_WAIT_MS` 覆盖），大型 Dart/Flutter 工作区会更快回退，分析在后台继续；此前会等待完整的 120 秒默认就绪超时。
+- **`lsp=false` 时借用常驻 LSP**：通过 `try_acquire_resident` 只借用已常驻的语言服务器，避免竞态导致的冷启动。借用的服务器忙碌、推送诊断结果未知或出错时，回退到语法工具链检查（`diag_toolchain::check`），不再把 `Unknown` 带入后续默认的 `get_diag`。显式 `lsp=true` 仍只使用 LSP 结果。
+
+#### 修复：`index_root` 多仓路由、跨子仓库搜索与权限报错（Fixed，#150）
+- **多仓父目录作为 `index_root`**：对包含至少 2 个直接子 git 仓库的父目录（`/` 和用户主目录除外），`search_code` 直接在各子仓库上执行有界的只读跨仓搜索，不会在父目录写入 `.astrolabe/`。
+- **其他工具按路径收窄后自动路由**：`find_symbol`、`resolve_contx`、`find_refs`、`goto_def` 和 `get_diag` 在 `path` / `path_filter`（子仓库前缀、符号链接的子仓库前缀或唯一的子路径）或 `task_description` 能唯一指向一个子仓库时自动路由到该仓库，并拒绝 `..` 穿越和越出根目录的路径。无法唯一收窄时仍会拒绝，并列出直接子仓库。
+- **未绑定模式下的 `index_root`**：未绑定工作区的会话中，工具 schema 将 `index_root` 标记为必填，并提示没有本地文件访问权限的会话跳过 Astrolabe 而不是重试。省略 `index_root` 且没有显式绝对路径或 `~/` 路径时，不会回退到其他会话的活动根目录。支持展开 `~/`、把绝对路径或 `~/` 形式的 `root` 提升为 `index_root`、把指向文件的 `index_root` 折入 `path`，以及从显式绝对 `path` / `path_filter` 推断根目录。
+- **权限错误与不可读的启动目录**：`index_root` 或显式启动根目录无权限时，明确报告权限不足，不再误报为“路径不存在”“不是目录”或“不在 git 仓库中”。跨子仓库搜索遇到不可读的子仓库时，结果降为 `confidence: partial` 并报告 `permission_denied`；存在不可读的兄弟仓库时不做自动路由。管道/MCP 模式下启动目录不可用或不可读时，正常进入未绑定模式。启动目录为 `/` 时直接判定为非 git 仓库，不再遍历其下的大量文件。
+
+#### 性能：并行冷搜索、正则预过滤与聚合计数（Performance，#149）
+- **并行冷搜索**：索引构建期间的 `search_code`（`search_while_building`）改为使用并行的文件搜索引擎（rayon + ripgrep `grep-searcher`），保持确定性的路径顺序、协作取消和截止时间；只对有命中的文件计算代码掩码。基准中冷启动 p95/max 下降约 56%–65%。
+- **整文件正则预过滤**：正则搜索先在整份缓存文本上匹配，再按行定位，保持逐行语义（包括 `\r\n` 和跨行零宽匹配）。
+- **计数与聚合零分配**：`count_only` 或 `aggregate` 时直接按文件累计命中数，不再为每次命中分配 `SearchHit`。
+
+#### 修复：`find_symbol` 编辑后的新鲜度（Fixed，#149）
+- **编辑后立即查询**：`find_symbol` 在返回命中结果或判定符号不存在之前，对相关的已索引文件比对磁盘上的修改时间和大小（最多 8,192 个文件），修复编辑后立刻查询仍返回旧结果的问题。基准中编辑后 0ms 查询的漏检率从 10/15 降为 0/15。
+- **Linux 上 watcher 不可信时仍比对磁盘**：Linux inotify 会把普通文件删除报告为目录树变更，使 watcher 进入不可信状态；此前磁盘比对在该状态下被跳过，`find_symbol` 仍会返回刚删除文件中的符号。现在不可信时同样执行磁盘比对。
+
+#### 安装与升级
+```bash
+npm i -g @zlnap/astrolabe@0.20.0
+astrolabe setup
+```
+
+### English
+
+#### Fixed: LSP push-diagnostics wait, Dart ready cap, and resident fallback (#148)
+- **Push-diagnostics wait**: language servers that only push diagnostics (such as `dart language-server`) are now actually waited on for `publishDiagnostics` during `get_diag`. An empty `diagnostics: []` is treated as the server explicitly reporting no diagnostics, distinct from never having received a push; a server crash or shutdown ends the wait immediately. `didChange`, `didClose`, LRU eviction, and watcher file changes clear stale cached diagnostics.
+- **Dart first-checkout ready cap**: the ready wait on the first checkout of `dart language-server` is capped at 5 seconds (override with `ASTROLABE_DART_READY_WAIT_MS`), so large Dart/Flutter workspaces fall back sooner while analysis continues in the background; previously the full 120-second default ready timeout applied.
+- **Borrowing a resident LSP with `lsp=false`**: `try_acquire_resident` borrows only an already resident language server, avoiding cold starts from races. When the borrowed server is busy or its push diagnostics are unknown or fail, the request falls back to the syntax toolchain check (`diag_toolchain::check`) instead of carrying `Unknown` into later default `get_diag` calls. Explicit `lsp=true` still uses LSP results only.
+
+#### Fixed: `index_root` routing, multi-repository search, and permission errors (#150)
+- **Multi-repository parent as `index_root`**: for a parent directory containing at least 2 direct child git repositories (excluding `/` and the home directory), `search_code` runs a bounded, read-only search across the children directly, without writing `.astrolabe/` into the parent.
+- **Other tools route after narrowing by path**: `find_symbol`, `resolve_contx`, `find_refs`, `goto_def`, and `get_diag` route automatically when `path` / `path_filter` (a child prefix, a symlinked child prefix, or a unique subpath) or `task_description` narrows unambiguously to one child repository, rejecting `..` traversal and paths outside the root. Calls that cannot be narrowed still refuse cleanly and list the direct children.
+- **`index_root` in unattached mode**: in sessions not attached to a workspace, tool schemas mark `index_root` as required and tell sessions without local file access to skip Astrolabe instead of retrying. Omitting `index_root` without an explicit absolute or `~/` path never falls back to another session's active roots. `~/` is expanded, an absolute or `~/` `root` is promoted to `index_root`, a file-valued `index_root` is folded into `path`, and the root can be inferred from an explicit absolute `path` / `path_filter`.
+- **Permission errors and unreadable startup directories**: permission denied on `index_root` or an explicit startup root is reported as such, instead of being misreported as a missing path, a non-directory, or a directory outside any git repository. Cross-child search that meets an unreadable child is downgraded to `confidence: partial` and reports `permission_denied`; automatic routing is skipped when a sibling repository is unreadable. In pipe/MCP mode, an unavailable or unreadable startup directory now enters unattached mode cleanly. A startup directory of `/` is treated as not a git repository without walking the many files beneath it.
+
+#### Performance: parallel cold search, regex prefilter, and aggregate counts (#149)
+- **Parallel cold search**: `search_code` while the index is still building (`search_while_building`) now uses the parallel file-search engine (rayon + ripgrep `grep-searcher`), preserving deterministic path order, cooperative cancellation, and deadlines; code masks are computed only for files with matches. In benchmarks, cold-start p95/max dropped by about 56%–65%.
+- **Whole-file regex prefilter**: regex search matches against the whole cached text first and then locates lines, preserving per-line semantics (including `\r\n` and zero-width matches across newlines).
+- **Zero-allocation counting and aggregation**: with `count_only` or `aggregate`, hits are counted per file directly, without allocating a `SearchHit` per match.
+
+#### Fixed: `find_symbol` freshness after edits (#149)
+- **Queries immediately after an edit**: before returning hits or concluding that a symbol is absent, `find_symbol` compares the modification time and size on disk of the relevant indexed files (up to 8,192 files), fixing stale results from queries issued right after an edit. In benchmarks, the miss rate for queries 0 ms after an edit dropped from 10/15 to 0/15.
+- **Disk comparison while the watcher is distrusted on Linux**: Linux inotify reports a plain file deletion as a tree change, which puts the watcher into a distrusted state; the disk comparison was previously skipped in that state, so `find_symbol` could still return symbols from a just-deleted file. The disk comparison now also runs while the watcher is distrusted.
+
+#### Install or upgrade
+```bash
+npm i -g @zlnap/astrolabe@0.20.0
+astrolabe setup
+```
+
 ## [0.19.0] - 2026-12-30
 
 ### 中文
