@@ -3009,16 +3009,33 @@ mod tests {
     fn pending_changes_flushed_on_stop() {
         let dir = TestDir::new();
         dir.write("seed.rs", "seed");
-        let (rx, handle) = watcher(&dir)
+        let (rx, handle, log) = watcher(&dir)
             .events(false)
             .poll_interval(Duration::from_millis(20))
             .debounce(Duration::from_secs(10)) // Long debounce so changes stay pending
-            .spawn();
+            .spawn_with_log();
 
-        thread::sleep(Duration::from_millis(50));
+        // Wait for the background baseline scan instead of a fixed sleep: on a
+        // slow runner the first scan can finish after the write below, which
+        // absorbs added.rs into the baseline and leaves nothing to flush.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !log.is_seeded() {
+            assert!(Instant::now() < deadline, "watcher baseline never seeded");
+            thread::sleep(Duration::from_millis(5));
+        }
+
         dir.write("added.rs", "content");
-        // Give time for poll to detect the file and put it in pending
-        thread::sleep(Duration::from_millis(60));
+        // Wait until a full poll scan that started after the write has
+        // completed, so added.rs is definitely in the pending set.
+        let written = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log.watermark() <= written {
+            assert!(
+                Instant::now() < deadline,
+                "poll never re-scanned after write"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
 
         handle.stop();
 
