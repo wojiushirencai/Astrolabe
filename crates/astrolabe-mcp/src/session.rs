@@ -1793,6 +1793,93 @@ fn inline_repair(session: &Arc<RootSession>, paths: Vec<RelPath>) -> bool {
     apply_pending(session, &mut pending)
 }
 
+/// Outcome of checking indexed paths directly against disk `(mtime_ns, len)`
+/// to cover native FS event delivery lag (e.g. macOS FSEvents coalescing right
+/// after an edit, while the watermark is still inside `FRESH_WINDOW`).
+pub(crate) enum StaleDiskRepair {
+    Clean,
+    Repaired,
+    Degraded(String),
+}
+
+/// Upper bound on indexed files checked by the query-time disk freshness
+/// backstop. Keeps zero-hit `find_symbol` and broad outlines fast on 50k–100k+
+/// file monorepos while giving full coverage on small-to-large repos (<= 8,192
+/// indexed files) and any scoped `path_filter` query.
+const MAX_DISK_FRESHNESS_CHECK_FILES: usize = 8_192;
+
+/// Compare `paths` against the `(mtime_ns, len)` recorded in `index`. If any
+/// indexed file changed or vanished on disk before the OS watcher reported it,
+/// repair up to `barrier_max` files inline (or degrade + trigger background
+/// rebuild when above the cap).
+pub(crate) fn repair_stale_indexed_paths(
+    session: &Arc<RootSession>,
+    index: &RepoIndex,
+    paths: &[&RelPath],
+) -> StaleDiskRepair {
+    if !index.has_file_stamps() || paths.is_empty() || paths.len() > MAX_DISK_FRESHNESS_CHECK_FILES
+    {
+        return StaleDiskRepair::Clean;
+    }
+    // A distrusted event stream (e.g. Linux inotify reports a plain file
+    // deletion as a tree change, which latches distrust and hides suspects)
+    // says the watcher may have missed changes; that is exactly when the
+    // direct disk comparison is needed, so it is not skipped here.
+    // Respect unapplied-file retry throttling.
+    if !session.apply_health.lock_or_recover().unapplied.is_empty() {
+        return StaleDiskRepair::Clean;
+    }
+
+    let is_stale = |path: &&RelPath| -> bool {
+        let Some((want_mtime, want_len)) = index.file_stamp(path) else {
+            return false;
+        };
+        match std::fs::metadata(session.root.join(path.as_str())) {
+            Err(_) => true,
+            Ok(meta) => {
+                let Some(mtime_ns) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                else {
+                    return true;
+                };
+                mtime_ns != want_mtime || meta.len() != want_len
+            }
+        }
+    };
+
+    let dirty: Vec<RelPath> = if paths.len() > 32 {
+        use rayon::prelude::*;
+        paths
+            .par_iter()
+            .filter(|p| is_stale(p))
+            .map(|p| (*p).clone())
+            .collect()
+    } else {
+        paths
+            .iter()
+            .filter(|p| is_stale(p))
+            .map(|p| (*p).clone())
+            .collect()
+    };
+
+    if dirty.is_empty() {
+        return StaleDiskRepair::Clean;
+    }
+    let count = dirty.len();
+    if count > session.knobs.barrier_max {
+        trigger_background_rebuild_arc(session);
+        return StaleDiskRepair::Degraded(staleness_note(count));
+    }
+    if inline_repair(session, dirty) {
+        StaleDiskRepair::Repaired
+    } else {
+        StaleDiskRepair::Degraded(staleness_note(count))
+    }
+}
+
 /// Kick a full `IncrementalIndex::build` without dropping to `Building`.
 pub(crate) fn trigger_background_rebuild_arc(session: &Arc<RootSession>) {
     let Some(active) = BuildActive::enter_if_open(session) else {

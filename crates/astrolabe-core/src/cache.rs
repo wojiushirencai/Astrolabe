@@ -62,6 +62,9 @@ pub struct CachedLines {
     line_starts: Vec<u32>,
     /// Explicit line arrays retain their boundaries and all line content.
     owned_lines: bool,
+    /// Whether `text` contains a `\r` not followed by `\n` (mixed `\r` + `\n`
+    /// files where `normalize_lone_cr` leaves bare `\r` inside a line).
+    has_bare_cr: bool,
 }
 
 impl CachedLines {
@@ -69,12 +72,16 @@ impl CachedLines {
     pub fn from_text(text: impl Into<String>) -> Self {
         let text = text.into();
         let mut line_starts = Vec::new();
+        let mut has_bare_cr = false;
         if !text.is_empty() {
             line_starts.push(0);
-            let len = text.len();
-            for (index, byte) in text.bytes().enumerate() {
+            let bytes = text.as_bytes();
+            let len = bytes.len();
+            for (index, &byte) in bytes.iter().enumerate() {
                 if byte == b'\n' && index + 1 < len {
                     line_starts.push(offset_u32(index + 1));
+                } else if byte == b'\r' && bytes.get(index + 1) != Some(&b'\n') {
+                    has_bare_cr = true;
                 }
             }
             line_starts.push(offset_u32(len));
@@ -83,6 +90,7 @@ impl CachedLines {
             text,
             line_starts,
             owned_lines: false,
+            has_bare_cr,
         }
     }
 
@@ -97,9 +105,13 @@ impl CachedLines {
         let mut text =
             String::with_capacity(lines.iter().map(String::len).sum::<usize>() + lines.len() - 1);
         let mut line_starts = Vec::with_capacity(lines.len() + 1);
+        let mut has_bare_cr = false;
         for (index, line) in lines.into_iter().enumerate() {
             if index != 0 {
                 text.push('\n');
+            }
+            if line.as_bytes().contains(&b'\r') {
+                has_bare_cr = true;
             }
             line_starts.push(offset_u32(text.len()));
             text.push_str(&line);
@@ -109,6 +121,7 @@ impl CachedLines {
             text,
             line_starts,
             owned_lines: true,
+            has_bare_cr,
         }
     }
 
@@ -157,6 +170,23 @@ impl CachedLines {
     /// be recoverable by parsing this text with [`str::lines`].
     pub fn as_text(&self) -> &str {
         &self.text
+    }
+
+    /// Start byte offsets of each line in [`Self::as_text`], plus a trailing
+    /// sentinel at `as_text().len()`. Empty when `self.is_empty()`.
+    pub fn line_starts(&self) -> &[u32] {
+        &self.line_starts
+    }
+
+    /// Whether this buffer was built from explicit owned lines via
+    /// [`Self::from_lines`] (which may retain bare `\r` inside a line).
+    pub fn is_owned_lines(&self) -> bool {
+        self.owned_lines
+    }
+
+    /// Whether [`Self::as_text`] contains a bare `\r` (not followed by `\n`).
+    pub fn has_bare_cr(&self) -> bool {
+        self.has_bare_cr
     }
 
     /// Materialize owned lines. Only for APIs that still take `&[String]`;

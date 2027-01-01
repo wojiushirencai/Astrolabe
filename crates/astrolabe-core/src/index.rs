@@ -186,6 +186,9 @@ struct ParsedRow {
     /// store or written to it by this parse). Lets [`insert_product`] fill the
     /// in-memory cache without encoding the same parse a second time.
     encoded: Option<Arc<[u8]>>,
+    /// `(mtime_ns, len)` observed before reading the file, used by query-time
+    /// freshness backstops to spot on-disk edits before native FS events land.
+    stat: Option<(u128, u64)>,
 }
 
 #[derive(Clone)]
@@ -699,6 +702,7 @@ fn stamp_hit(
         loc: stamp.loc,
         parsed,
         encoded: Some(Arc::from(bytes)),
+        stat: Some((stat.mtime_ns, stat.len)),
     })
 }
 
@@ -812,6 +816,7 @@ fn parse_one(
                         loc,
                         parsed,
                         encoded: Some(Arc::from(bytes)),
+                        stat: stat.map(|s| (s.mtime_ns, s.len)),
                     });
                 }
                 Err(error) => {
@@ -872,6 +877,7 @@ fn parse_one(
                 loc,
                 parsed,
                 encoded,
+                stat: stat.map(|s| (s.mtime_ns, s.len)),
             })
         }
         Err(error) => {
@@ -1163,6 +1169,7 @@ fn row_from_product(path: RelPath, product: &CachedProduct) -> Option<ParsedRow>
         loc: product.loc,
         parsed: product.decode()?,
         encoded: Some(Arc::clone(&product.encoded)),
+        stat: None,
     })
 }
 
@@ -1679,6 +1686,8 @@ pub struct IncrementalIndex {
     resolvers: Arc<ResolverSet>,
     /// Per-file import resolutions, reused while the file set is unchanged.
     resolutions: Arc<ResolutionCache>,
+    /// `(mtime_ns, len)` observed when each indexed file was last parsed.
+    file_stamps: Arc<HashMap<RelPath, (u128, u64)>>,
 }
 
 impl std::fmt::Debug for IncrementalIndex {
@@ -1734,6 +1743,11 @@ impl IncrementalIndex {
         (report.parse_failures, report.partial_parses) = split_partial(&outcome.failures);
         let parsed_at = started.elapsed();
         let products = fill_products(&outcome.parsed, opts.parse_cache_bytes);
+        let file_stamps: HashMap<RelPath, (u128, u64)> = outcome
+            .parsed
+            .iter()
+            .filter_map(|row| row.stat.map(|st| (row.path.clone(), st)))
+            .collect();
         if cancelled() {
             return None;
         }
@@ -1759,6 +1773,7 @@ impl IncrementalIndex {
             failure_retries: HashMap::new(),
             resolvers: Arc::new(resolvers),
             resolutions: Arc::new(resolutions.unwrap_or_default()),
+            file_stamps: Arc::new(file_stamps),
         })
     }
 
@@ -1795,6 +1810,16 @@ impl IncrementalIndex {
     /// Authored source files hidden by a declared build-output exclude.
     pub fn excluded_source_paths(&self) -> &[RelPath] {
         &self.excluded_sources
+    }
+
+    /// `(mtime_ns, len)` observed when `path` was last parsed into this snapshot.
+    pub fn file_stamp(&self, path: &RelPath) -> Option<(u128, u64)> {
+        self.file_stamps.get(path).copied()
+    }
+
+    /// Whether this snapshot carries on-disk `(mtime_ns, len)` stamps.
+    pub fn has_file_stamps(&self) -> bool {
+        !self.file_stamps.is_empty()
     }
 
     /// Bytes currently held by the retained parse products.
@@ -2017,6 +2042,18 @@ pub fn index_repo_incremental(
     }
     products.run_pending();
 
+    let mut file_stamps: HashMap<RelPath, (u128, u64)> = previous
+        .file_stamps
+        .iter()
+        .filter(|(p, _)| admitted.contains(p) && !dirty.contains(*p))
+        .map(|(p, &st)| (p.clone(), st))
+        .collect();
+    for row in &outcome.parsed {
+        if let Some(st) = row.stat {
+            file_stamps.insert(row.path.clone(), st);
+        }
+    }
+
     reused.extend(outcome.parsed);
     let reuse = changed_langs.as_deref().map(|changed| ResolveReuse {
         cache: &previous.resolutions,
@@ -2034,6 +2071,7 @@ pub fn index_repo_incremental(
         failure_retries,
         resolvers: Arc::new(resolvers),
         resolutions: Arc::new(resolutions.unwrap_or_default()),
+        file_stamps: Arc::new(file_stamps),
     }
 }
 
