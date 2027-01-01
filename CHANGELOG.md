@@ -30,6 +30,9 @@ npm 已发布为 `@zlnap/astrolabe`；crates.io 尚未发布。tag 与 release �
 - **编辑后立即查询**：`find_symbol` 在返回命中结果或判定符号不存在之前，对相关的已索引文件比对磁盘上的修改时间和大小（最多 8,192 个文件），修复编辑后立刻查询仍返回旧结果的问题。基准中编辑后 0ms 查询的漏检率从 10/15 降为 0/15。
 - **Linux 上 watcher 不可信时仍比对磁盘**：Linux inotify 会把普通文件删除报告为目录树变更，使 watcher 进入不可信状态；此前磁盘比对在该状态下被跳过，`find_symbol` 仍会返回刚删除文件中的符号。现在不可信时同样执行磁盘比对。
 
+#### macOS 测试修复（#151）
+- 修复 `pending_changes_flushed_on_stop` 在较慢的 macOS runner 上与后台基线扫描之间的竞态：测试改为等待基线扫描完成、并等待写入之后的一次完整轮询扫描结束，不再使用固定休眠。仅涉及测试。
+
 #### 安装与升级
 ```bash
 npm i -g @zlnap/astrolabe@0.20.0
@@ -57,6 +60,9 @@ astrolabe setup
 #### Fixed: `find_symbol` freshness after edits (#149)
 - **Queries immediately after an edit**: before returning hits or concluding that a symbol is absent, `find_symbol` compares the modification time and size on disk of the relevant indexed files (up to 8,192 files), fixing stale results from queries issued right after an edit. In benchmarks, the miss rate for queries 0 ms after an edit dropped from 10/15 to 0/15.
 - **Disk comparison while the watcher is distrusted on Linux**: Linux inotify reports a plain file deletion as a tree change, which puts the watcher into a distrusted state; the disk comparison was previously skipped in that state, so `find_symbol` could still return symbols from a just-deleted file. The disk comparison now also runs while the watcher is distrusted.
+
+#### macOS test fix (#151)
+- Fixed a race in `pending_changes_flushed_on_stop` against the background baseline scan on slower macOS runners: the test now waits for the baseline scan to finish and for a full poll scan started after the write to complete, instead of using fixed sleeps. Test-only change.
 
 #### Install or upgrade
 ```bash
